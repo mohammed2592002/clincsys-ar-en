@@ -455,15 +455,18 @@ export function createBackupService({ db, getAuth, finance, mapColumns, sanitize
         // Bound accumulated output by bytes, while avoiding a zlib write per row.
         let pending:string[]=[],pendingBytes=0;
         const flush=async()=>{if(!pending.length)return;const chunk=pending.join('');pending=[];pendingBytes=0;await sink(chunk);};
-        const write=async(chunk:string)=>{check();const bytes=Buffer.byteLength(chunk);if(pendingBytes+bytes>EXPORT_WRITE_BYTES)await flush();if(bytes>=EXPORT_WRITE_BYTES){await sink(chunk);return;}pending.push(chunk);pendingBytes+=bytes;};
-        const check=()=>{checkExportMemory();if(options.signal?.aborted)throw Object.assign(new Error('Export aborted'),{code:'EXPORT_ABORTED'});};
+        const write=async(chunk:string)=>{checkAbort();const bytes=Buffer.byteLength(chunk);if(pendingBytes+bytes>EXPORT_WRITE_BYTES)await flush();if(bytes>=EXPORT_WRITE_BYTES){await sink(chunk);return;}pending.push(chunk);pendingBytes+=bytes;};
+        const checkAbort=()=>{if(options.signal?.aborted)throw Object.assign(new Error('Export aborted'),{code:'EXPORT_ABORTED'});};
+        // The memory guard is a page/table boundary check: calling it for every row
+        // made a 2M-row export do 2M process.memoryUsage() reads.
+        const check=()=>{checkExportMemory();checkAbort();};
         async function array(table:string,cid?:string,transform?:(r:any)=>any) {
             await write('[');let first=true,last='';
             while(true){
                 check();
                 const where=[...(cid?['clinicId = ?']:[]),...(last?['id > ?']:[])];
                 const rows=(await db.execute({sql:`SELECT * FROM ${table}${where.length?' WHERE '+where.join(' AND '):''} ORDER BY id ASC LIMIT 1000`,args:[...(cid?[cid]:[]),...(last?[last]:[])]})).rows;
-                for(const row of rows){check();await write((first?'':',')+JSON.stringify(transform?transform(unpack(row)):unpack(row)));first=false;}
+                for(const row of rows){await write((first?'':',')+JSON.stringify(transform?transform(unpack(row)):unpack(row)));first=false;}
                 if(rows.length<1000)break;last=rows[rows.length-1].id;
             }
             await write(']');
@@ -477,7 +480,7 @@ export function createBackupService({ db, getAuth, finance, mapColumns, sanitize
         for(const c of clinics){
             check();options.stage?.('clinic');
             await db.financeTransaction(c.id,async()=>{
-                const info=await one('clinics',c.id);
+                const info=c; // already read above; one() re-read the same row for every clinic
                 await write((first?'':',')+'{"credentialSchemaVersion":'+CREDENTIAL_SCHEMA_VERSION+',"clinicInfo":'+JSON.stringify(await clinicCredentialCopy(info,hashPassword)));
                 // Flat records/teeth/xrays are authoritative. Legacy nested
                 // duplicates are unnecessary, and normalize() accepts both.

@@ -1,5 +1,6 @@
 import {installRenewalsLog} from './renewalsLog';
 import {installLegacyReadIndexes} from './readIndexes';
+import {installExportIndexes} from './exportIndexes';
 import {createBackupService} from './backup';
 import {installSyntheticRestore} from './syntheticRestore';
 import {installSystemBackup} from './systemBackup';
@@ -4474,6 +4475,9 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[CrownDent Server] Multi-Tenant Dental SaaS running on http://localhost:${PORT}`);
+    // Keyset paging indexes for backups. Runs after the server is accepting
+    // requests so a big table's build never delays the deploy.
+    void installExportIndexes(dbClient).catch(e => console.warn('[export-indexes] skipped:', e?.message));
   });
 }
 

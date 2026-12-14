@@ -32,7 +32,7 @@
     "test:patient-workspace": "npm run lint && npm run build && node tests/run-patient-workspace.mjs",
     "test:payment-methods": "npm run lint && npm run build && tsx tests/payment-methods.test.ts && node tests/run-payment-methods.mjs && TEST_UI_ENTRY=tests/lab-payment-methods.integration.cjs node tests/run-payment-methods.mjs",
     "test:backup-credentials": "npm run lint && npm run build && node tests/backup-credentials.integration.mjs",
-    "test:backups": "npm run lint && npm run build && tsx tests/backup-rollback.test.ts && tsx tests/column-map.test.ts && node tests/backup-credentials.integration.mjs && node tests/backups.integration.mjs && TEST_UI_ENTRY=tests/financial-print.integration.cjs TEST_ARTIFACT_DIR=/downloads/backup-print-proof node tests/run-payment-methods.mjs && node --expose-gc tests/clinic-export.postgres.mjs",
+    "test:backups": "npm run lint && npm run build && tsx tests/backup-rollback.test.ts && tsx tests/column-map.test.ts && tsx tests/export-indexes.test.ts && node tests/backup-credentials.integration.mjs && node tests/backups.integration.mjs && TEST_UI_ENTRY=tests/financial-print.integration.cjs TEST_ARTIFACT_DIR=/downloads/backup-print-proof node tests/run-payment-methods.mjs && node --expose-gc tests/clinic-export.postgres.mjs",
     "test:screen-activity": "npm run lint && npm run build && tsx tests/screen-activity.test.ts && node tests/run-screen-activity.mjs",
     "test:finance:concurrency": "node tests/finance-concurrency.mjs",
     "test:api-limits": "tsx tests/api-limits.test.ts && node tests/scoped-fixes.integration.mjs",
@@ -44,7 +44,8 @@
     "test:clinic-export": "npm run build && node --expose-gc tests/clinic-export.postgres.mjs",
     "test:backup-r2": "esbuild tests/backup-r2.test.ts --bundle --platform=node --format=cjs --packages=external --outfile=dist-test/backup-r2.cjs && node dist-test/backup-r2.cjs",
     "test:restore-progress": "esbuild tests/restore-progress.test.ts --bundle --platform=node --format=cjs --packages=external --outfile=dist-test/restore-progress.cjs && node dist-test/restore-progress.cjs",
-    "test:column-map": "tsx tests/column-map.test.ts"
+    "test:column-map": "tsx tests/column-map.test.ts",
+    "test:export-indexes": "tsx tests/export-indexes.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1108.0",
