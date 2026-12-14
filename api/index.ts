@@ -5,6 +5,7 @@ import {installSyntheticRestore} from './syntheticRestore';
 import {installSystemBackup} from './systemBackup';
 import { DEFAULT_PAYMENT_METHODS } from '../src/utils/paymentMethods';
 import {commandMessage} from '../src/utils/commandMessages';
+import {tableSchemas, mapDataToColumns} from '../src/utils/columnMap';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createFinanceService } from './finance';
 import 'dotenv/config';
@@ -1450,16 +1451,6 @@ const ALLOWED_TABLES = [
   'system_settings', 'announcements', 'superadmin_credentials', 'xrays', 'teeth'
 ];
 
-interface ColumnInfo {
-  name: string;
-  type: string;
-  notnull: number;
-  dflt_value: any;
-  pk: number;
-}
-
-const tableSchemas: Record<string, ColumnInfo[]> = {};
-
 function tableHasColumn(tableName: string, colName: string): boolean {
   const schema = tableSchemas[tableName];
   if (!schema) return false;
@@ -1540,104 +1531,6 @@ async function loadTableSchemas() {
   } catch (err) {
     console.error('[Database] Error loading table schemas:', err);
   }
-}
-
-function mapDataToColumns(tableName: string, finalId: string, data: any, clinicId?: string | null, patientId?: string | null, createdAt?: string) {
-  const tableKey = tableName.toLowerCase();
-  const columns = tableSchemas[tableName] || tableSchemas[tableKey] || [];
-  
-  if (columns.length === 0) {
-    const isExcludedClinic = ['files', 'system_settings', 'announcements', 'superadmin_credentials'].includes(tableKey);
-    const hasPatient = ['records', 'appointments', 'prescriptions', 'xrays', 'teeth'].includes(tableKey);
-    const cols = ['id', 'data'];
-    const vals: any[] = [finalId, JSON.stringify(data)];
-    if (clinicId && !isExcludedClinic) { cols.push('clinicId'); vals.push(clinicId); }
-    if (patientId && hasPatient) { cols.push('patientId'); vals.push(patientId); }
-    if (createdAt && tableKey !== 'files') { cols.push('createdAt'); vals.push(createdAt); }
-    return { cols, vals };
-  }
-
-  const cols: string[] = [];
-  const vals: any[] = [];
-
-  for (const col of columns) {
-    const colName = col.name;
-    const colNameLower = colName.toLowerCase();
-
-    // 1. Primary keys or ID columns for legacy tables
-    const isPrimaryKey = colNameLower === 'id' ||
-      (tableKey === 'patients' && colNameLower === 'patient_id') ||
-      (tableKey === 'appointments' && colNameLower === 'appointment_id') ||
-      (tableKey === 'prescriptions' && colNameLower === 'prescription_id') ||
-      (tableKey === 'records' && colNameLower === 'session_id');
-
-    if (isPrimaryKey) {
-      cols.push(colName);
-      vals.push(finalId);
-      continue;
-    }
-
-    // 2. data column
-    if (colNameLower === 'data') {
-      cols.push(colName);
-      vals.push(JSON.stringify(data));
-      continue;
-    }
-
-    // 3. clinic ID
-    if (colNameLower === 'clinicid' || colNameLower === 'clinic_id') {
-      cols.push(colName);
-      vals.push(clinicId || data?.clinicId || data?.clinic_id || '');
-      continue;
-    }
-
-    // 4. patient ID
-    if (colNameLower === 'patientid' || colNameLower === 'patient_id') {
-      cols.push(colName);
-      vals.push(patientId || data?.patientId || data?.patient_id || '');
-      continue;
-    }
-
-    // 5. created at
-    if (colNameLower === 'createdat' || colNameLower === 'created_at') {
-      cols.push(colName);
-      vals.push(createdAt || data?.createdAt || data?.created_at || new Date().toISOString());
-      continue;
-    }
-
-    // 6. Generic data fields: extract from data object
-    let val = data?.[colName];
-    if (val === undefined) {
-      // try camelCase version
-      const camelCaseName = colName.replace(/_([a-z])/g, (g) => g[1].toUpperCase());
-      val = data?.[camelCaseName];
-    }
-    if (val === undefined) {
-      // try snake_case version
-      const snakeCaseName = colName.replace(/([A-Z])/g, "_$1").toLowerCase();
-      val = data?.[snakeCaseName];
-    }
-
-    if (val !== undefined) {
-      cols.push(colName);
-      if (typeof val === 'object' && val !== null) {
-        vals.push(JSON.stringify(val));
-      } else {
-        vals.push(val);
-      }
-    } else if (col.notnull && col.dflt_value === null) {
-      // Column is NOT NULL and has no default value, we must provide a safe fallback default!
-      cols.push(colName);
-      const colTypeLower = col.type.toLowerCase();
-      if (colTypeLower.includes('int') || colTypeLower.includes('dec') || colTypeLower.includes('num') || colTypeLower.includes('real') || colTypeLower.includes('double')) {
-        vals.push(0);
-      } else {
-        vals.push('');
-      }
-    }
-  }
-
-  return { cols, vals };
 }
 
 // Migration Engine: Version-controlled database schema migrations
