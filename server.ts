@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import app from './api/index';
-import { initDb, closeDatabase } from './api/index';
+import { initDb, closeDatabase, startExportIndexInstaller } from './api/index';
 import path from 'path';
 import fs from 'fs';
 
@@ -80,6 +80,7 @@ async function startServer() {
 
     const server = app.listen(PORT, '0.0.0.0', () => {
       console.log(`[CrownDent Server] Multi-Tenant Dental SaaS running on http://localhost:${PORT}`);
+      startExportIndexInstaller();
     });
 
     const { initWebSocketServer } = await import('./api/index');

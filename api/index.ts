@@ -4475,15 +4475,20 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[CrownDent Server] Multi-Tenant Dental SaaS running on http://localhost:${PORT}`);
-    // Keyset paging indexes for backups. Runs after the server is accepting
-    // requests so a big table's build never delays the deploy.
-    void installExportIndexes(dbClient).catch(e => console.warn('[export-indexes] skipped:', e?.message));
+    startExportIndexInstaller();
   });
 }
 
 const isMainFile = process.argv[1] && (process.argv[1].endsWith('api/index.ts') || process.argv[1].endsWith('api/index'));
 if (!process.env.VERCEL && isMainFile) {
   startServer();
+}
+
+// Keyset paging indexes for backups. Runs after the server accepts requests so
+// a big table's build never delays a deploy. Both entry points call it: this
+// module when run directly, and server.ts which is the production entry.
+export function startExportIndexInstaller() {
+  void installExportIndexes(dbClient).catch(e => console.warn('[export-indexes] skipped:', e?.message));
 }
 
 export { app, initDb, hashPassword, verifyPassword, isPasswordHashed };
