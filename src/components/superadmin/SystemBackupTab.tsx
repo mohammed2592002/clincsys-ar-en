@@ -5,6 +5,8 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Clinic } from '../../types';
 import { useDialogs } from '../DialogContext';
 import { downloadSystemBackupGz, getSavedSystemBackup, clearSavedSystemBackup, fetchSystemBackupStatus, startNativeSystemBackupDownload, SystemBackupProgress, SavedSystemBackup } from '../../utils/backupService';
+import { uploadBackupToR2 } from '../../utils/backupUpload';
+import { mapRestoreJob } from '../../utils/restoreProgressMap';
 import {
   Database,
   Download,
@@ -30,61 +32,14 @@ export default function SystemBackupTab({ onRefreshClinics }: SystemBackupTabPro
   const [progressOpen, setProgressOpen] = useState(false);
   const activeJobRef = useRef<string | null>(null);
   const restoreFileNameRef = useRef<string | null>(null);
+  // True while this tab is uploading the file to R2: the poller must not
+  // overwrite the live upload progress with the previous server job.
+  const localUploadRef = useRef(false);
 
   const fmtSize = (bytes: number) => bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + ' MiB' : Math.round(bytes / 1024) + ' KiB';
   const fmtSecs = (ms: number) => (ms / 1000).toFixed(1);
 
-  const mapServerJob = (job: any): RestoreProgressState => {
-    const total = Number(job.totalClinics) || Number(job.validatedClinics) || 1;
-    const done = job.state === 'completed';
-    const failed = job.state === 'failed';
-    const validating = job.state === 'validating';
-    const restoring = job.state === 'restoring';
-    const cDetail = (n: number) => t('superadmin.restoreProgress.clinicOf', { n, total });
-    const stages: ProgressStage[] = [
-      { key: 'upload', state: 'done', detail: t('superadmin.restoreProgress.doneInSecs', { s: fmtSecs(job.uploadMs || 0) }) },
-      { key: 'validate', state: validating ? 'running' : 'done', detail: validating ? cDetail(job.validatedClinics || 0) : t('superadmin.restoreProgress.doneInSecs', { s: fmtSecs(job.validationMs || 0) }), pct: validating ? (100 * (job.validatedClinics || 0)) / total : undefined },
-      { key: 'restore', state: restoring ? 'running' : done ? 'done' : 'waiting', detail: restoring ? cDetail(job.completedClinics || 0) : done ? t('superadmin.restoreProgress.clinicsWritten', { n: job.completedClinics }) : t('superadmin.restoreProgress.waitingValidate'), pct: restoring ? (100 * (job.completedClinics || 0)) / total : undefined },
-      { key: 'verify', state: done ? 'done' : restoring && (job.completedClinics || 0) >= total ? 'running' : 'waiting', detail: done ? t('superadmin.restoreProgress.verifyDone') : t('superadmin.restoreProgress.verifyHint') },
-    ];
-    if (failed) {
-      const idx = job.state === 'validating' ? 1 : 2;
-      for (let i = idx; i < 4; i++) stages[i] = { ...stages[i], state: i === idx ? 'error' : 'waiting', detail: i === idx ? job.errors?.[0] : t('superadmin.restoreProgress.notStarted') };
-    }
-    const counts = done && job.verifiedCounts ? [
-      { labelKey: 'superadmin.restoreProgress.count.clinics', value: job.completedClinics },
-      { labelKey: 'superadmin.restoreProgress.count.patients', value: job.verifiedCounts.patients },
-      { labelKey: 'superadmin.restoreProgress.count.appointments', value: job.verifiedCounts.appointments },
-      { labelKey: 'superadmin.restoreProgress.count.prescriptions', value: job.verifiedCounts.prescriptions },
-      { labelKey: 'superadmin.restoreProgress.count.shifts', value: job.verifiedCounts.shifts },
-      { labelKey: 'superadmin.restoreProgress.count.receipts', value: job.verifiedCounts.finance_receipts },
-      { labelKey: 'superadmin.restoreProgress.count.subscriptions', value: job.verifiedCounts.renewals },
-    ].filter(c => typeof c.value === 'number') : undefined;
-    return {
-      source: 'server',
-      status: done ? 'completed' : failed ? 'failed' : 'running',
-      fileName: restoreFileNameRef.current || 'full-system-backup.json.gz',
-      fileSizeLabel: job.uploadedBytes ? fmtSize(job.uploadedBytes) : undefined,
-      stages,
-      error: failed ? job.errors?.[0] : undefined,
-      nothingWritten: failed && (job.completedClinics || 0) === 0,
-      partialNote: failed && (job.completedClinics || 0) > 0 ? t('superadmin.restoreProgress.partialNote', { n: job.completedClinics }) : undefined,
-      counts,
-      reportLines: [
-        `System restore job ${job.id}`,
-        `Status: ${job.state}`,
-        `Upload: ${fmtSecs(job.uploadMs || 0)}s (${job.uploadedBytes} bytes)`,
-        `Validation: ${fmtSecs(job.validationMs || 0)}s (${job.validatedClinics}/${total})`,
-        `Restore: ${fmtSecs(job.restoreMs || 0)}s (${job.completedClinics}/${total})`,
-        `Total: ${fmtSecs(job.totalMs || 0)}s`,
-        `Peak process RSS: ${fmtSize(job.peakRssBytes || 0)}`,
-        `Min free host RAM: ${fmtSize(job.minFreeHostBytes || 0)}`,
-        ...(job.superadminCredentialsFilled ? ['Superadmin account was missing and was filled from file; a live account is never replaced'] : []),
-        ...(job.errors || []).map((e: string) => `Error: ${e}`),
-        ...(job.verifiedCounts ? Object.entries(job.verifiedCounts).map(([k, v]) => `${k}: ${v}`) : []),
-      ],
-    };
-  };
+  const mapServerJob = (job: any) => mapRestoreJob(job, { t, fmtSize, fmtSecs, fileName: restoreFileNameRef.current });
 
   // Watch server-side restore jobs: the active one closely, the latest one passively.
   useEffect(() => {
@@ -93,10 +48,11 @@ export default function SystemBackupTab({ onRefreshClinics }: SystemBackupTabPro
     const poll = async () => {
       try {
         const active = activeJobRef.current;
+        if (localUploadRef.current && !active) { if (!stop) timer = setTimeout(poll, 1000); return; }
         const r = await fetch(active ? '/api/system-restore/' + active : '/api/system-restore', { headers: { ...authHeaders() } as any });
         if (r.ok) {
           const job = await r.json();
-          const running = job.state === 'uploading' || job.state === 'validating' || job.state === 'restoring';
+          const running = job.state === 'uploading' || job.state === 'downloading' || job.state === 'validating' || job.state === 'restoring';
           const recent = running || (job.finishedAt && Date.now() - Date.parse(job.finishedAt) < 30 * 60 * 1000);
           if (recent && !stop) setRestoreProgress(mapServerJob(job));
           if (active && !running) activeJobRef.current = null;
@@ -225,7 +181,8 @@ export default function SystemBackupTab({ onRefreshClinics }: SystemBackupTabPro
     e.target.value = '';
   };
 
-  // Step 2: stream the file to the unified restore route after typing RESTORE
+  // Step 2: upload the file straight to R2 (browser -> bucket, never through the
+  // app server), then hand the object key to the server after typing RESTORE.
   const handleExecuteConfirmedRestore = async () => {
     const trimmed = restoreConfirmInput.trim().toUpperCase();
     if (trimmed !== 'RESTORE' && trimmed !== 'استعادة') {
@@ -236,6 +193,8 @@ export default function SystemBackupTab({ onRefreshClinics }: SystemBackupTabPro
     const fileToRestore = pendingRestoreFile;
     setPendingRestoreFile(null);
     setBackupLoading(true);
+    localUploadRef.current = true;
+    restoreFileNameRef.current = fileToRestore.name;
 
     const starting: RestoreProgressState = {
       source: 'server',
@@ -243,7 +202,7 @@ export default function SystemBackupTab({ onRefreshClinics }: SystemBackupTabPro
       fileName: fileToRestore.name,
       fileSizeLabel: fmtSize(fileToRestore.size),
       stages: [
-        { key: 'upload', state: 'running', detail: fmtSize(fileToRestore.size) },
+        { key: 'upload', state: 'running', detail: t('superadmin.restoreProgress.uploadingNow'), pct: 0 },
         { key: 'validate', state: 'waiting', detail: t('superadmin.restoreProgress.waitingUpload') },
         { key: 'restore', state: 'waiting', detail: t('superadmin.restoreProgress.waitingValidate') },
         { key: 'verify', state: 'waiting', detail: t('superadmin.restoreProgress.verifyHint') },
@@ -253,18 +212,24 @@ export default function SystemBackupTab({ onRefreshClinics }: SystemBackupTabPro
     setProgressOpen(true);
 
     try {
-      const res = await fetch('/api/system-restore', {
-        method: 'POST',
-        headers: { ...authHeaders(), 'content-type': 'application/gzip' } as any,
-        body: fileToRestore,
+      const { jobId } = await uploadBackupToR2(fileToRestore, {
+        onProgress: (p) => {
+          const pct = p.totalBytes ? Math.min(100, (p.sentBytes / p.totalBytes) * 100) : 0;
+          setRestoreProgress(prev => (prev && prev.status === 'running' && !activeJobRef.current) ? {
+            ...prev,
+            stages: prev.stages.map(stage => stage.key === 'upload'
+              ? { ...stage, state: 'running' as const, pct, detail: t('superadmin.restoreProgress.uploadingParts', { done: p.uploadedParts, total: p.totalParts }) }
+              : stage),
+          } : prev);
+        },
       });
-      const launch = await res.json().catch(() => ({}));
-      if (res.status !== 202 || !launch.id) throw new Error(launch.message || 'Restore launch failed');
-      activeJobRef.current = launch.id;
-      restoreFileNameRef.current = fileToRestore.name;
-      // The poller picks the job up and drives the window from real server state.
+      activeJobRef.current = jobId;
+      localUploadRef.current = false;
+      // The poller takes over from here and drives the window from server state.
     } catch (err: any) {
+      localUploadRef.current = false;
       const msg = err.message || err.toString();
+      console.error('System restore upload failed:', msg);
       setRestoreProgress({
         ...starting,
         status: 'failed',
@@ -276,6 +241,11 @@ export default function SystemBackupTab({ onRefreshClinics }: SystemBackupTabPro
         ],
         error: msg,
         nothingWritten: true,
+        reportLines: [
+          `Restore upload failed for ${fileToRestore.name} (${fileToRestore.size} bytes)`,
+          `Error: ${msg}`,
+          `At: ${new Date().toISOString()}`,
+        ],
       });
       pushHistory({ name: fileToRestore.name, date: new Date().toISOString(), ok: false, clinics: 0 });
     } finally {

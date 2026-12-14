@@ -41,7 +41,9 @@
     "test:patient-search": "TEST_UI=1 TEST_UI_ENTRY=tests/patient-search.ui.cjs node tests/run-finance.mjs",
     "test:renewals-log": "npm run lint && npm run build && node tests/renewals-log.postgres.mjs && TEST_UI_ENTRY=tests/renewals-log.ui.cjs node tests/run-admin-save.mjs",
     "test:system-export": "npm run lint && npm run build && node tests/system-export.transport.mjs && node tests/system-export.postgres.mjs && node tests/system-export.roundtrip.cjs && TEST_UI_ENTRY=tests/system-export.ui.cjs node tests/run-admin-save.mjs && node --max-old-space-size=128 tests/system-export.scale.mjs",
-    "test:clinic-export": "npm run build && node --expose-gc tests/clinic-export.postgres.mjs"
+    "test:clinic-export": "npm run build && node --expose-gc tests/clinic-export.postgres.mjs",
+    "test:backup-r2": "esbuild tests/backup-r2.test.ts --bundle --platform=node --format=cjs --packages=external --outfile=dist-test/backup-r2.cjs && node dist-test/backup-r2.cjs",
+    "test:restore-progress": "esbuild tests/restore-progress.test.ts --bundle --platform=node --format=cjs --packages=external --outfile=dist-test/restore-progress.cjs && node dist-test/restore-progress.cjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1108.0",

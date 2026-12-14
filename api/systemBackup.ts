@@ -12,9 +12,33 @@ import { ignore } from 'stream-json/filters/Ignore';
 import { streamArray } from 'stream-json/streamers/StreamArray';
 import { streamObject } from 'stream-json/streamers/StreamObject';
 import { validateBackupHash } from './backupCredentials';
+import {
+  getBackupStorage,
+  isBackupKey,
+  buildBackupKey,
+  createMultipartBackup,
+  completeMultipartBackup,
+  abortMultipartBackup,
+  headBackupObject,
+  openBackupObject,
+  pruneBackups,
+  BACKUP_MAX_BYTES,
+  BACKUP_MAX_PARTS,
+  BACKUP_PART_SIZE,
+  BACKUP_PRESIGN_TTL_SECONDS,
+  BACKUP_RETENTION_COUNT,
+} from './backupStorage';
 
-// Unified single-format (.json.gz) system backup: streaming download endpoint and
-// streaming clinic-by-clinic restore with a live progress job. Real feature, all hosts.
+// Unified single-format (.json.gz) system backup: streaming download endpoint,
+// direct browser->R2 backup upload, and streaming clinic-by-clinic restore with
+// a live progress job.
+//
+// Restore no longer depends on the backup file travelling through the reverse
+// proxy as a request body: a slow uplink used to exceed the proxy's request-read
+// timeout (Traefik: 60s by default) and kill the upload mid-body, which surfaced
+// as a job that died with "aborted" and nothing written. The browser now uploads
+// straight to R2, hands over the object key, and the server streams the object
+// back down on its own time.
 export function installSystemBackup(app: any, deps: any) {
   const { getAuth, getReady } = deps;
   const jobs = new Map<string, any>();
@@ -48,6 +72,21 @@ export function installSystemBackup(app: any, deps: any) {
     return true;
   }
 
+  // Small JSON bodies only (object keys, part lists, hashes). These routes are
+  // registered before the global body parser, so they read their own body.
+  async function readJsonBody(req: any, maxBytes = 256 * 1024): Promise<any> {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > maxBytes) throw new Error('Request body too large');
+      chunks.push(Buffer.from(chunk));
+    }
+    if (!size) return {};
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  }
+
+  // ==================== EXPORT ====================
   // Resumable download. The export is generated ONCE into a private temporary
   // file (mode 0600, own 0700 directory), then served from that file with a
   // correct Content-Length and HTTP Range support, so a dropped connection
@@ -168,6 +207,171 @@ export function installSystemBackup(app: any, deps: any) {
     const job={id,state:'pending',created:Date.now(),bytes:0};exports.set(id,job);await sendExport(req,res,job);
   });
 
+  // ==================== RESTORE ====================
+  const TABLES = ['patients', 'appointments', 'records', 'teeth', 'xrays', 'prescriptions', 'custom_medications', 'custom_categories', 'shifts', 'expenses', 'inventory', 'billing', 'closings', 'laboratories', 'lab_orders', 'lab_work_types'];
+
+  // Every failure path records the job id and the real error in the container
+  // log as well as in the job, so a failed restore is never silent again.
+  const logRestore = (job: any, stage: string, error?: any) => {
+    const line: any = { id: job.id, stage, state: job.state, uploadedBytes: job.uploadedBytes, downloadedBytes: job.downloadedBytes, completedClinics: job.completedClinics, errors: (job.errors || []).slice(0, 3) };
+    if (error) {
+      line.error = error?.message || String(error);
+      if (error?.code) line.code = error.code;
+      console.error('[system-restore]', JSON.stringify(line));
+    } else {
+      console.info('[system-restore]', JSON.stringify(line));
+    }
+  };
+
+  function startJob(extra: any) {
+    const id = crypto.randomUUID();
+    // Create the temp directory before claiming the slot: if the disk is full we
+    // must not leave the server permanently "busy" with no job to finish.
+    let dir: string;
+    try {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'system-restore-'));
+    } catch (e: any) {
+      console.error('[system-restore]', JSON.stringify({ id, stage: 'job-start', error: e?.message, code: e?.code }));
+      throw e;
+    }
+    busy = true;
+    const file = path.join(dir, 'backup.json.gz');
+    const started = Date.now(), cpu = process.cpuUsage();
+    const job: any = {
+      id,
+      state: 'uploading',
+      startedAt: new Date().toISOString(),
+      source: extra?.source || 'upload',
+      objectKey: extra?.objectKey,
+      declaredBytes: extra?.declaredBytes,
+      expectedSha256: extra?.sha256 || null,
+      uploadedBytes: 0,
+      downloadedBytes: 0,
+      completedClinics: 0,
+      validatedClinics: 0,
+      peakRssBytes: process.memoryUsage().rss,
+      minFreeHostBytes: os.freemem(),
+      errors: [],
+    };
+    jobs.set(id, job);
+    lastJobId = id;
+    let previousCpu = process.cpuUsage(), previousTime = Date.now();
+    const monitor = setInterval(() => {
+      const now = Date.now(), used = process.cpuUsage(previousCpu);
+      job.peakCpuOneCorePercent = Math.max(job.peakCpuOneCorePercent || 0, (used.user + used.system) / ((now - previousTime) * 10));
+      previousCpu = process.cpuUsage();
+      previousTime = now;
+      job.peakRssBytes = Math.max(job.peakRssBytes, process.memoryUsage().rss, process.resourceUsage().maxRSS * 1024);
+      job.minFreeHostBytes = Math.min(job.minFreeHostBytes, os.freemem());
+    }, 250);
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      job.peakRssBytes = Math.max(job.peakRssBytes, process.resourceUsage().maxRSS * 1024);
+      clearInterval(monitor);
+      job.totalMs = Date.now() - started;
+      job.cpuMicros = process.cpuUsage(cpu);
+      job.finishedAt = new Date().toISOString();
+      busy = false;
+      try { save(job); } catch (e: any) { console.error('[system-restore]', JSON.stringify({ id: job.id, stage: 'save', error: e?.message })); }
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+    };
+    return { job, dir, file, finish };
+  }
+
+  // Validation, clinic-by-clinic restore and verification, all from the local
+  // temp file the upload or the R2 download produced.
+  async function runRestoreJob(job: any, file: string, finish: () => void, baseReq: any = {}) {
+    const globals: any = {}; const clinicIds = new Set<string>(); const expected: any = {}; const restoreStart = Date.now();
+    let stage = 'validating';
+    try {
+      await read(file, false, async (key, value) => { globals[key] = value; });
+      job.databaseDriver = deps.isPostgres && deps.isPostgres() ? 'postgresql' : 'local';
+      if (globals.backupScope !== 'FULL_SYSTEM_BACKUP' || globals.schemaVersion !== 3 || !Number.isInteger(globals.totalClinicsCount)) throw Error('Expected a version-3 full system backup / ملف نسخة شاملة غير صالح');
+      job.totalClinics = globals.totalClinicsCount;
+      for (const key of ['renewalsLog', 'broadcasts', 'systemSettings'])
+        if (globals[key] !== undefined) {
+          if (!Array.isArray(globals[key])) throw Error('Invalid global backup records / سجلات عامة غير صالحة');
+          for (const row of globals[key])
+            if (!row || typeof row !== 'object' || typeof row.id !== 'string' || !row.id || row.id.length > 200) throw Error('Invalid global record / سجل عام غير صالح');
+        }
+      if (globals.superadminCredentials !== undefined) {
+        if (!Array.isArray(globals.superadminCredentials) || globals.superadminCredentials.length > 1) throw Error('Invalid platform credentials / حساب منصة غير صالح');
+        for (const row of globals.superadminCredentials) {
+          if (row?.id !== 'main' || typeof row.email !== 'string' || !row.email.trim() || typeof row.password !== 'string' || !row.password) throw Error('Invalid platform credentials / حساب منصة غير صالح');
+          validateBackupHash(row.password);
+        }
+      }
+      for (const t of TABLES) expected[t] = 0; expected.finance_receipts = 0; expected.renewals = (globals.renewalsLog || []).length;
+      await read(file, true, async (_key, item) => {
+        deps.backups.validateClinic(item);
+        const cid = String(item.clinicInfo?.id || item.clinicId || '');
+        if (!cid || clinicIds.has(cid)) throw Error('Missing or duplicate clinic id / رقم عيادة مفقود أو مكرر');
+        clinicIds.add(cid);
+        const data = item.data || item;
+        for (const t of TABLES) expected[t] += (data[t] || []).length;
+        for (const p of data.patients || []) for (const t of ['records', 'teeth', 'xrays']) expected[t] += (p[t] || []).length;
+        expected.finance_receipts += (data.finance_state?.receipts || data.financeState?.receipts || []).length;
+        job.validatedClinics++;
+      });
+      if (clinicIds.size !== globals.totalClinicsCount) throw Error('Clinic count mismatch / عدد العيادات غير مطابق');
+      job.validationMs = Date.now() - restoreStart; job.state = 'restoring'; stage = 'restoring'; const applying = Date.now();
+      logRestore(job, 'restoring');
+      await read(file, true, async (_key, item) => {
+        await deps.backups.restoreClinic(String(item.clinicInfo?.id || item.clinicId), item, { type: 'admin' });
+        job.completedClinics++; job.lastClinicId = String(item.clinicInfo?.id || item.clinicId); save(job);
+        await new Promise(r => setTimeout(r, 25));
+      });
+      // Global records through the shared restore rules (clinic list already applied above).
+      let result: any, status = 200;
+      const globalReq = Object.create(baseReq || {}); globalReq.body = { action: 'restore_system', backup: { ...globals, superadminCredentials: [], clinics: [] } };
+      await deps.backups.handler(globalReq, { json: (x: any) => { result = x; }, status: (s: number) => { status = s; return { json: (x: any) => { result = x; } }; } });
+      if (status !== 200 || !result?.success) throw Error(result?.message || 'Global records restore failed / فشلت استعادة السجلات العامة');
+      // A platform archive can fill an absent account, never replace a live one
+      // (same rule as the restore_system handler in backup.ts).
+      for (const row of globals.superadminCredentials || []) {
+        const existing = await deps.db.execute({ sql: 'SELECT id FROM superadmin_credentials WHERE id = ?', args: ['main'] });
+        if (!existing.rows.length) {
+          await deps.db.execute({ sql: 'INSERT INTO superadmin_credentials (id, email, password, updatedAt) VALUES (?, ?, ?, ?)', args: ['main', row.email, row.password, row.updatedAt || new Date().toISOString()] });
+          job.superadminCredentialsFilled = true;
+        }
+      }
+      job.restoreMs = Date.now() - applying;
+      stage = 'verify';
+      // Verification: no restored table may hold fewer rows than the file carried.
+      const ids = [...clinicIds]; job.verifiedCounts = {};
+      const actual: any = {};
+      for (const table of [...TABLES, 'renewals', 'finance_receipts']) {
+        let count = 0;
+        for (const cid of ids) { const r = await deps.db.execute({ sql: `SELECT COUNT(*) AS n FROM ${table} WHERE clinicId = ?`, args: [cid] }); count += Number(r.rows[0].n); }
+        actual[table] = count;
+      }
+      job.verifiedCounts = { patients: actual.patients, appointments: actual.appointments, prescriptions: actual.prescriptions, shifts: actual.shifts, renewals: actual.renewals, finance_receipts: actual.finance_receipts };
+      for (const t of ['patients', 'appointments', 'prescriptions', 'shifts', 'finance_receipts'])
+        if (actual[t] < expected[t]) throw Error('Post-restore count below file data: ' + t + ' (' + actual[t] + ' < ' + expected[t] + ')');
+      job.state = 'completed';
+      logRestore(job, 'completed');
+    } catch (e: any) {
+      job.state = 'failed';
+      job.failedStage = stage;
+      job.errors.push(e.message);
+      logRestore(job, stage, e);
+    } finally {
+      finish();
+      // Keep the bucket bounded: newest N backups stay, older ones go.
+      const storage = getBackupStorage();
+      if (storage) {
+        try {
+          const deleted = await pruneBackups(storage, BACKUP_RETENTION_COUNT);
+          if (deleted.length) console.info('[system-restore]', JSON.stringify({ id: job.id, stage: 'retention', deleted }));
+        } catch (e: any) {
+          console.warn('[system-restore] retention cleanup skipped:', e?.message);
+        }
+      }
+    }
+  }
+
   app.get('/api/system-restore', async (req: any, res: any) => {
     if (!await authorized(req, res)) return;
     let job = lastJobId ? jobs.get(lastJobId) : null;
@@ -184,94 +388,175 @@ export function installSystemBackup(app: any, deps: any) {
     res.json(job);
   });
 
+  // Whether the dedicated backup bucket is usable, so the UI can say so plainly
+  // instead of failing at upload time.
+  app.get('/api/system-backup/storage', async (req: any, res: any) => {
+    if (!await authorized(req, res)) return;
+    const storage = getBackupStorage();
+    res.setHeader('cache-control', 'no-store');
+    res.json({
+      configured: Boolean(storage),
+      bucket: storage ? storage.bucket : null,
+      partSize: BACKUP_PART_SIZE,
+      maxBytes: BACKUP_MAX_BYTES,
+      maxParts: BACKUP_MAX_PARTS,
+      presignTtlSeconds: BACKUP_PRESIGN_TTL_SECONDS,
+      retentionCount: BACKUP_RETENTION_COUNT,
+    });
+  });
+
+  // Step 1: the browser asks where to put the file. The server picks the key.
+  app.post('/api/system-restore/r2/create', async (req: any, res: any) => {
+    if (!await authorized(req, res)) return;
+    const storage = getBackupStorage();
+    if (!storage) return res.status(503).json({ message: 'Backup storage is not configured / تخزين النسخ غير مُعد', code: 'backup_storage_unconfigured' });
+    if (busy) return res.status(409).json({ message: 'A restore is already active / توجد استعادة نشطة بالفعل' });
+    let body: any;
+    try { body = await readJsonBody(req); } catch (e: any) { return res.status(400).json({ message: 'Invalid request / طلب غير صالح', error: e?.message }); }
+    const size = Number(body?.size);
+    if (!Number.isFinite(size) || size <= 0) return res.status(400).json({ message: 'Missing file size / حجم الملف مطلوب' });
+    if (size > BACKUP_MAX_BYTES) return res.status(413).json({ message: 'Backup is larger than 1 GiB / النسخة أكبر من 1 جيجابايت' });
+    const requestedName = String(body?.fileName || 'backup.json.gz');
+    if (!/\.json\.gz$/i.test(requestedName)) return res.status(400).json({ message: 'Upload one gzip-compressed FULL_SYSTEM_BACKUP JSON file / ارفع ملف JSON مضغوط gzip واحد' });
+    const key = buildBackupKey(requestedName);
+    try {
+      const created = await createMultipartBackup(storage, key, size);
+      res.setHeader('cache-control', 'no-store');
+      return res.json({
+        key,
+        uploadId: created.uploadId,
+        partSize: created.partSize,
+        parts: created.parts,
+        expiresInSeconds: BACKUP_PRESIGN_TTL_SECONDS,
+      });
+    } catch (e: any) {
+      console.error('[system-restore]', JSON.stringify({ stage: 'r2-create', error: e?.message, code: e?.code }));
+      return res.status(502).json({ message: 'Could not start the upload / تعذر بدء الرفع', error: e?.message || 'r2_error' });
+    }
+  });
+
+  // Cleanup for a cancelled or failed browser upload.
+  app.post('/api/system-restore/r2/abort', async (req: any, res: any) => {
+    if (!await authorized(req, res)) return;
+    const storage = getBackupStorage();
+    if (!storage) return res.status(503).json({ message: 'Backup storage is not configured / تخزين النسخ غير مُعد' });
+    let body: any;
+    try { body = await readJsonBody(req); } catch { return res.status(400).json({ message: 'Invalid request' }); }
+    if (!isBackupKey(body?.key) || typeof body?.uploadId !== 'string' || !body.uploadId) return res.status(400).json({ message: 'Invalid key or upload id' });
+    try { await abortMultipartBackup(storage, body.key, body.uploadId); return res.json({ aborted: true }); }
+    catch (e: any) { return res.status(502).json({ message: 'Could not abort the upload', error: e?.message }); }
+  });
+
+  // Step 2: the browser says the parts are up. The server completes the
+  // multipart upload, then downloads the object, checks the sha256 it was given,
+  // and only then validates and restores. The request itself stays tiny, so no
+  // proxy timeout can touch it.
+  app.post('/api/system-restore/r2/start', async (req: any, res: any) => {
+    if (!await authorized(req, res)) return;
+    const storage = getBackupStorage();
+    if (!storage) return res.status(503).json({ message: 'Backup storage is not configured / تخزين النسخ غير مُعد', code: 'backup_storage_unconfigured' });
+    if (busy) return res.status(409).json({ message: 'A restore is already active / توجد استعادة نشطة بالفعل' });
+    let body: any;
+    try { body = await readJsonBody(req, 512 * 1024); } catch (e: any) { return res.status(400).json({ message: 'Invalid request / طلب غير صالح', error: e?.message }); }
+    const key = body?.key;
+    if (!isBackupKey(key)) return res.status(400).json({ message: 'Invalid object key / مفتاح الملف غير صالح' });
+    const uploadId = String(body?.uploadId || '');
+    if (!uploadId) return res.status(400).json({ message: 'Missing upload id' });
+    const parts = Array.isArray(body?.parts) ? body.parts.map((p: any) => ({ partNumber: Number(p?.partNumber), etag: String(p?.etag || '') })) : [];
+    if (!parts.length || parts.length > BACKUP_MAX_PARTS) return res.status(400).json({ message: 'Invalid part list / قائمة الأجزاء غير صالحة' });
+    const expectedSha256 = typeof body?.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(body.sha256) ? body.sha256.toLowerCase() : null;
+    const declaredBytes = Number(body?.size) || 0;
+
+    let started: any;
+    try { started = startJob({ source: 'r2', objectKey: key, declaredBytes, sha256: expectedSha256 }); }
+    catch { return res.status(500).json({ message: 'Could not start the restore job / تعذر بدء الاستعادة' }); }
+    const { job, file, finish } = started;
+    job.state = 'downloading';
+    res.setHeader('cache-control', 'no-store');
+    res.status(202).json({ id: job.id, statusPath: '/api/system-restore/' + job.id, key, state: job.state });
+
+    void (async () => {
+      try {
+        await completeMultipartBackup(storage, key, uploadId, parts);
+        const head = await headBackupObject(storage, key);
+        job.objectBytes = head.bytes;
+        job.uploadedBytes = head.bytes;
+        if (declaredBytes && head.bytes !== declaredBytes) throw Error('Stored object size does not match the file / حجم الملف على التخزين لا يطابق الملف');
+        const object = await openBackupObject(storage, key);
+        const whole = crypto.createHash('sha256');
+        const partHashes: string[] = [];
+        let currentPart = crypto.createHash('sha256');
+        let inPart = 0;
+        const hasher = new Transform({
+          transform(chunk: Buffer, _enc, cb) {
+            whole.update(chunk);
+            job.downloadedBytes += chunk.length;
+            let offset = 0;
+            while (offset < chunk.length) {
+              const room = BACKUP_PART_SIZE - inPart;
+              const take = Math.min(room, chunk.length - offset);
+              currentPart.update(chunk.subarray(offset, offset + take));
+              inPart += take; offset += take;
+              if (inPart === BACKUP_PART_SIZE) { partHashes.push(currentPart.digest('hex')); currentPart = crypto.createHash('sha256'); inPart = 0; }
+            }
+            cb(null, chunk);
+          },
+          flush(cb) { if (inPart > 0) partHashes.push(currentPart.digest('hex')); cb(); },
+        });
+        const downloadStart = Date.now();
+        await pipeline(object.body as any, hasher, fs.createWriteStream(file));
+        job.downloadMs = Date.now() - downloadStart;
+        const actualSha256 = whole.digest('hex');
+        job.sha256 = actualSha256;
+        if (expectedSha256 && actualSha256 !== expectedSha256) throw Error('Checksum mismatch: the stored file differs from the one you uploaded / بصمة الملف لا تطابق الملف المرفوع');
+        // Per-part hashes catch a corrupted part even when the client could not hash the whole file.
+        const expectedParts = Array.isArray(body?.partHashes) ? body.partHashes.map((h: any) => String(h || '').toLowerCase()) : [];
+        if (expectedParts.length === partHashes.length) {
+          for (let i = 0; i < partHashes.length; i++) {
+            if (expectedParts[i] && expectedParts[i] !== partHashes[i]) throw Error(`Checksum mismatch in part ${i + 1} / بصمة الجزء ${i + 1} لا تطابق`);
+          }
+        }
+        job.checksumVerified = Boolean(expectedSha256) || expectedParts.length > 0;
+        job.state = 'validating';
+        logRestore(job, 'downloaded');
+        await runRestoreJob(job, file, finish, req);
+      } catch (e: any) {
+        job.state = 'failed';
+        job.failedStage = 'upload';
+        job.errors.push(e.message);
+        logRestore(job, 'download', e);
+        finish();
+      }
+    })();
+  });
+
+  // Legacy: the file body itself travels through the proxy. Kept for older
+  // clients and for local testing; a slow uplink still hits the proxy's
+  // request-read timeout here, which is exactly why the UI moved to R2.
   app.post('/api/system-restore', async (req: any, res: any) => {
     if (!await authorized(req, res)) return;
     if (busy) return res.status(409).json({ message: 'A restore is already active / توجد استعادة نشطة بالفعل' });
     if (req.headers['content-type'] !== 'application/gzip') return res.status(415).json({ message: 'Upload one gzip-compressed FULL_SYSTEM_BACKUP JSON file / ارفع ملف JSON مضغوط gzip واحد' });
-    busy = true;
-    const id = crypto.randomUUID(), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'system-restore-')), file = path.join(dir, 'backup.json.gz');
-    const started = Date.now(), cpu = process.cpuUsage();
-    const job: any = { id, state: 'uploading', startedAt: new Date().toISOString(), uploadedBytes: 0, completedClinics: 0, validatedClinics: 0, peakRssBytes: process.memoryUsage().rss, minFreeHostBytes: os.freemem(), errors: [] };
-    jobs.set(id, job); lastJobId = id;
-    let previousCpu = process.cpuUsage(), previousTime = Date.now();
-    const monitor = setInterval(() => { const now = Date.now(), used = process.cpuUsage(previousCpu); job.peakCpuOneCorePercent = Math.max(job.peakCpuOneCorePercent || 0, (used.user + used.system) / ((now - previousTime) * 10)); previousCpu = process.cpuUsage(); previousTime = now; job.peakRssBytes = Math.max(job.peakRssBytes, process.memoryUsage().rss, process.resourceUsage().maxRSS * 1024); job.minFreeHostBytes = Math.min(job.minFreeHostBytes, os.freemem()); }, 250);
-    const finish = () => { job.peakRssBytes = Math.max(job.peakRssBytes, process.resourceUsage().maxRSS * 1024); clearInterval(monitor); job.totalMs = Date.now() - started; job.cpuMicros = process.cpuUsage(cpu); job.finishedAt = new Date().toISOString(); busy = false; save(job); fs.rmSync(dir, { recursive: true, force: true }); };
+    let started: any;
+    try { started = startJob({ source: 'upload' }); }
+    catch { return res.status(500).json({ message: 'Could not start the restore job / تعذر بدء الاستعادة' }); }
+    const { job, file, finish } = started;
     try {
-      const counter = new Transform({ transform(chunk, _enc, cb) { job.uploadedBytes += chunk.length; cb(job.uploadedBytes > 1024 ** 3 ? new Error('Compressed upload exceeds 1 GiB') : null, chunk); } });
+      const counter = new Transform({ transform(chunk, _enc, cb) { job.uploadedBytes += chunk.length; cb(job.uploadedBytes > BACKUP_MAX_BYTES ? new Error('Compressed upload exceeds 1 GiB') : null, chunk); } });
       await pipeline(req, counter, fs.createWriteStream(file));
-      job.uploadMs = Date.now() - started; job.state = 'validating';
-      res.status(202).json({ id, statusPath: '/api/system-restore/' + id, uploadedBytes: job.uploadedBytes, uploadMs: job.uploadMs });
-    } catch (e: any) { job.state = 'failed'; job.errors.push(e.message); finish(); if (!res.headersSent) res.status(400).json(job); return; }
-    // Continue after the one upload completes, with one clinic in memory at a time.
-    void (async () => {
-      const globals: any = {}; const clinicIds = new Set<string>(); const expected: any = {}; const restoreStart = Date.now();
-      const TABLES = ['patients', 'appointments', 'records', 'teeth', 'xrays', 'prescriptions', 'custom_medications', 'custom_categories', 'shifts', 'expenses', 'inventory', 'billing', 'closings', 'laboratories', 'lab_orders', 'lab_work_types'];
-      try {
-        await read(file, false, async (key, value) => { globals[key] = value; });
-        job.databaseDriver = deps.isPostgres && deps.isPostgres() ? 'postgresql' : 'local';
-        if (globals.backupScope !== 'FULL_SYSTEM_BACKUP' || globals.schemaVersion !== 3 || !Number.isInteger(globals.totalClinicsCount)) throw Error('Expected a version-3 full system backup / ملف نسخة شاملة غير صالح');
-        job.totalClinics = globals.totalClinicsCount;
-        for (const key of ['renewalsLog', 'broadcasts', 'systemSettings'])
-          if (globals[key] !== undefined) {
-            if (!Array.isArray(globals[key])) throw Error('Invalid global backup records / سجلات عامة غير صالحة');
-            for (const row of globals[key])
-              if (!row || typeof row !== 'object' || typeof row.id !== 'string' || !row.id || row.id.length > 200) throw Error('Invalid global record / سجل عام غير صالح');
-          }
-        if (globals.superadminCredentials !== undefined) {
-          if (!Array.isArray(globals.superadminCredentials) || globals.superadminCredentials.length > 1) throw Error('Invalid platform credentials / حساب منصة غير صالح');
-          for (const row of globals.superadminCredentials) {
-            if (row?.id !== 'main' || typeof row.email !== 'string' || !row.email.trim() || typeof row.password !== 'string' || !row.password) throw Error('Invalid platform credentials / حساب منصة غير صالح');
-            validateBackupHash(row.password);
-          }
-        }
-        for (const t of TABLES) expected[t] = 0; expected.finance_receipts = 0; expected.renewals = (globals.renewalsLog || []).length;
-        await read(file, true, async (_key, item) => {
-          deps.backups.validateClinic(item);
-          const cid = String(item.clinicInfo?.id || item.clinicId || '');
-          if (!cid || clinicIds.has(cid)) throw Error('Missing or duplicate clinic id / رقم عيادة مفقود أو مكرر');
-          clinicIds.add(cid);
-          const data = item.data || item;
-          for (const t of TABLES) expected[t] += (data[t] || []).length;
-          for (const p of data.patients || []) for (const t of ['records', 'teeth', 'xrays']) expected[t] += (p[t] || []).length;
-          expected.finance_receipts += (data.finance_state?.receipts || data.financeState?.receipts || []).length;
-          job.validatedClinics++;
-        });
-        if (clinicIds.size !== globals.totalClinicsCount) throw Error('Clinic count mismatch / عدد العيادات غير مطابق');
-        job.validationMs = Date.now() - restoreStart; job.state = 'restoring'; const applying = Date.now();
-        await read(file, true, async (_key, item) => {
-          await deps.backups.restoreClinic(String(item.clinicInfo?.id || item.clinicId), item, { type: 'admin' });
-          job.completedClinics++; job.lastClinicId = String(item.clinicInfo?.id || item.clinicId); save(job);
-          await new Promise(r => setTimeout(r, 25));
-        });
-        // Global records through the shared restore rules (clinic list already applied above).
-        let result: any, status = 200;
-        const globalReq = Object.create(req); globalReq.body = { action: 'restore_system', backup: { ...globals, superadminCredentials: [], clinics: [] } };
-        await deps.backups.handler(globalReq, { json: (x: any) => { result = x; }, status: (s: number) => { status = s; return { json: (x: any) => { result = x; } }; } });
-        if (status !== 200 || !result?.success) throw Error(result?.message || 'Global records restore failed / فشلت استعادة السجلات العامة');
-        // A platform archive can fill an absent account, never replace a live one
-        // (same rule as the restore_system handler in backup.ts).
-        for (const row of globals.superadminCredentials || []) {
-          const existing = await deps.db.execute({ sql: 'SELECT id FROM superadmin_credentials WHERE id = ?', args: ['main'] });
-          if (!existing.rows.length) {
-            await deps.db.execute({ sql: 'INSERT INTO superadmin_credentials (id, email, password, updatedAt) VALUES (?, ?, ?, ?)', args: ['main', row.email, row.password, row.updatedAt || new Date().toISOString()] });
-            job.superadminCredentialsFilled = true;
-          }
-        }
-        job.restoreMs = Date.now() - applying;
-        // Verification: no restored table may hold fewer rows than the file carried.
-        const ids = [...clinicIds]; job.verifiedCounts = {};
-        const actual: any = {};
-        for (const table of [...TABLES, 'renewals', 'finance_receipts']) {
-          let count = 0;
-          for (const cid of ids) { const r = await deps.db.execute({ sql: `SELECT COUNT(*) AS n FROM ${table} WHERE clinicId = ?`, args: [cid] }); count += Number(r.rows[0].n); }
-          actual[table] = count;
-        }
-        job.verifiedCounts = { patients: actual.patients, appointments: actual.appointments, prescriptions: actual.prescriptions, shifts: actual.shifts, renewals: actual.renewals, finance_receipts: actual.finance_receipts };
-        for (const t of ['patients', 'appointments', 'prescriptions', 'shifts', 'finance_receipts'])
-          if (actual[t] < expected[t]) throw Error('Post-restore count below file data: ' + t + ' (' + actual[t] + ' < ' + expected[t] + ')');
-        job.state = 'completed';
-      } catch (e: any) { job.state = 'failed'; job.errors.push(e.message); }
-      finally { finish(); }
-    })();
+      job.uploadMs = Date.now() - Date.parse(job.startedAt);
+      job.state = 'validating';
+      logRestore(job, 'uploaded');
+      res.status(202).json({ id: job.id, statusPath: '/api/system-restore/' + job.id, uploadedBytes: job.uploadedBytes, uploadMs: job.uploadMs });
+    } catch (e: any) {
+      job.state = 'failed';
+      job.failedStage = 'upload';
+      job.errors.push(e.message);
+      logRestore(job, 'upload', e);
+      finish();
+      if (!res.headersSent) res.status(400).json(job);
+      return;
+    }
+    void runRestoreJob(job, file, finish, req);
   });
 }
