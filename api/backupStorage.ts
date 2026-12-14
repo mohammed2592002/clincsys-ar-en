@@ -19,6 +19,7 @@ import {
   AbortMultipartUploadCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListPartsCommand,
   ListObjectsV2Command,
   DeleteObjectCommand,
 } from '@aws-sdk/client-s3';
@@ -33,7 +34,23 @@ export const BACKUP_MAX_BYTES = BACKUP_PART_SIZE * BACKUP_MAX_PARTS;
 export const BACKUP_PRESIGN_TTL_SECONDS = 900; // 15 minutes
 export const BACKUP_RETENTION_COUNT = 3;
 
-const BACKUP_KEY_RE = /^backups\/\d{4}-\d{2}-\d{2}\/[A-Za-z0-9._-]{1,140}\.json\.gz$/;
+// backups/full-<Cairo date>-<Cairo HHmm>-<10 random hex>.json.gz
+// Readable at a glance in the bucket listing, and the random tail keeps it from
+// being guessable: backup keys live in a bucket that is also the public image
+// bucket, so a key must never be derivable from a date, a clinic id or a sequence.
+const BACKUP_KEY_RE = /^backups\/full-\d{4}-\d{2}-\d{2}-\d{4}-[0-9a-f]{10}\.json\.gz$/;
+
+// The clinic owner reads these names in Cairo, so the stamp is Cairo wall time,
+// not UTC.
+export function cairoStamp(now: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Cairo',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(now);
+  const get = (type: string) => parts.find((part) => part.type === type)?.value || '';
+  return `${get('year')}-${get('month')}-${get('day')}-${get('hour')}${get('minute')}`;
+}
 
 export interface BackupStorage {
   client: S3Client;
@@ -47,7 +64,8 @@ export function getBackupStorage(): BackupStorage | null {
   const secretAccessKey = (process.env.R2_SECRET_ACCESS_KEY || '').trim();
   const endpoint = (process.env.R2_ENDPOINT || '').trim();
   if (accessKeyId.length < 10 || secretAccessKey.length < 10 || !endpoint) return null;
-  const bucket = (process.env.R2_BACKUP_BUCKET || 'coredentsys-backups').trim();
+  // Falls back to the app's existing bucket: backups then live under backups/.
+  const bucket = (process.env.R2_BACKUP_BUCKET || process.env.R2_BUCKET_NAME || 'coredentsys-backups').trim();
   const client = new S3Client({
     region: 'auto',
     endpoint,
@@ -61,13 +79,10 @@ export function isBackupKey(key: unknown): key is string {
 }
 
 // Server-chosen key: the browser never picks where its bytes land.
-export function buildBackupKey(fileName: string): string {
-  const day = new Date().toISOString().slice(0, 10);
-  const raw = String(fileName || '').trim() || 'backup.json.gz';
-  let safe = raw.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^_+/, '');
-  if (safe.length > 100) safe = safe.slice(safe.length - 100);
-  if (!/\.json\.gz$/i.test(safe)) safe += '.json.gz';
-  return `backups/${day}/${Date.now()}-${crypto.randomBytes(6).toString('hex')}-${safe}`;
+// Shape: backups/full-2026-12-14-0245-3f9a2c7b1e.json.gz
+export function buildBackupKey(_fileName?: string): string {
+  const random = crypto.randomBytes(5).toString('hex'); // 10 lowercase hex chars
+  return `backups/full-${cairoStamp()}-${random}.json.gz`;
 }
 
 export function partCountFor(sizeBytes: number): number {
@@ -106,6 +121,35 @@ export async function createMultipartBackup(
     parts.push({ partNumber, url });
   }
   return { uploadId, partSize: BACKUP_PART_SIZE, parts };
+}
+
+// Authoritative part list straight from R2. The browser cannot always read the
+// ETag of a part PUT (it is a non-safelisted response header, so a CORS rule
+// without ExposeHeaders hides it), so the server asks R2 what it actually
+// stored instead of trusting the client.
+export async function listMultipartParts(
+  storage: BackupStorage,
+  key: string,
+  uploadId: string
+): Promise<{ partNumber: number; etag: string; size: number }[]> {
+  const parts: { partNumber: number; etag: string; size: number }[] = [];
+  let marker: string | undefined;
+  do {
+    const page = await storage.client.send(
+      new ListPartsCommand({
+        Bucket: storage.bucket,
+        Key: key,
+        UploadId: uploadId,
+        PartNumberMarker: marker,
+        MaxParts: 1000,
+      })
+    );
+    for (const part of page.Parts || []) {
+      parts.push({ partNumber: Number(part.PartNumber), etag: String(part.ETag || ''), size: Number(part.Size || 0) });
+    }
+    marker = page.IsTruncated ? String(page.NextPartNumberMarker ?? '') : undefined;
+  } while (marker);
+  return parts.sort((a, b) => a.partNumber - b.partNumber);
 }
 
 export async function completeMultipartBackup(

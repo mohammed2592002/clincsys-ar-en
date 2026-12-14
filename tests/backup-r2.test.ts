@@ -10,6 +10,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import assert from 'node:assert';
+import fs from 'node:fs';
 import express from 'express';
 
 type Stored = { body: Buffer; lastModified: number };
@@ -78,6 +79,15 @@ function startFakeS3(): Promise<{ port: number; close: () => Promise<void> }> {
       uploads.delete(String(query.get('uploadId')));
       res.writeHead(204);
       return res.end();
+    }
+    if (req.method === 'GET' && query.has('uploadId')) {
+      const upload = uploads.get(String(query.get('uploadId')));
+      if (!upload) { res.writeHead(404); return res.end(); }
+      const parts = [...upload.parts.entries()].sort((a, b) => a[0] - b[0]).map(([partNumber, body]) =>
+        `<Part><PartNumber>${partNumber}</PartNumber><ETag>"${crypto.createHash('md5').update(body).digest('hex')}"</ETag><Size>${body.length}</Size></Part>`
+      ).join('');
+      res.writeHead(200, { 'Content-Type': 'application/xml' });
+      return res.end(`<?xml version="1.0" encoding="UTF-8"?><ListPartsResult><IsTruncated>false</IsTruncated>${parts}</ListPartsResult>`);
     }
     if (req.method === 'GET' && query.get('list-type') === '2') {
       const prefix = query.get('prefix') || '';
@@ -179,7 +189,30 @@ async function main() {
   };
 
   const { uploadBackupToR2 } = await import('../src/utils/backupUpload');
-  const { pruneBackups, getBackupStorage, listBackups } = await import('../api/backupStorage');
+  const { pruneBackups, getBackupStorage, listBackups, buildBackupKey, isBackupKey } = await import('../api/backupStorage');
+
+  // ---------- 0. key shape and bucket resolution ----------
+  const keyA = buildBackupKey('CMS_FULL_SYSTEM_BACKUP_2026-12-14.json.gz');
+  const keyB = buildBackupKey('CMS_FULL_SYSTEM_BACKUP_2026-12-14.json.gz');
+  assert.ok(isBackupKey(keyA), 'a built key must validate: ' + keyA);
+  assert.notStrictEqual(keyA, keyB, 'two uploads must never share a key');
+  assert.match(keyA, /^backups\/full-\d{4}-\d{2}-\d{2}-\d{4}-[0-9a-f]{10}\.json\.gz$/, 'key shape: ' + keyA);
+  assert.ok(isBackupKey('backups/full-2026-12-14-0245-3f9a2c7b1e.json.gz') === true, 'the documented shape must validate');
+  assert.ok(isBackupKey('backups/full-2026-12-14-0245.json.gz') === false, 'a key without the random tail must be rejected');
+  assert.ok(isBackupKey('backups/2026-12-14/plain-name.json.gz') === false, 'a guessable key must be rejected');
+  const withBackupBucket = process.env.R2_BACKUP_BUCKET;
+  delete process.env.R2_BACKUP_BUCKET;
+  process.env.R2_BUCKET_NAME = 'coredentsys';
+  const fallbackStorage = getBackupStorage();
+  assert.strictEqual(fallbackStorage?.bucket, 'coredentsys', 'an unset backup bucket must fall back to R2_BUCKET_NAME');
+  process.env.R2_BACKUP_BUCKET = withBackupBucket;
+  assert.strictEqual(getBackupStorage()?.bucket, BUCKET);
+  const sources = ['api/backupStorage.ts', 'src/utils/backupUpload.ts', 'src/components/superadmin/SystemBackupTab.tsx'];
+  for (const file of sources) {
+    const text = fs.readFileSync(file, 'utf8');
+    assert.ok(!/R2_PUBLIC_URL|publicUrl/.test(text), `${file} must never build a public URL for a backup`);
+  }
+  console.log('PASS key shape: backups/full-<cairo date>-<cairo HHmm>-<10 hex>.json.gz, no public URL anywhere in the backup path');
 
   const waitForJob = async (id: string, timeoutMs = 60000) => {
     const deadline = Date.now() + timeoutMs;
@@ -194,9 +227,21 @@ async function main() {
   // ---------- 1. small backup, full happy path ----------
   const small = buildBackup(2);
   const smallFile = new File([small], 'full-system-backup.json.gz', { type: 'application/gzip' });
+  // Simulates a browser that cannot read the ETag of a part PUT because the
+  // bucket's CORS rule does not expose it: the server must complete from R2's
+  // own part list instead.
+  const noEtagFetch: typeof fetch = async (input: any, init?: any) => {
+    const response = await scopedFetch(input, init);
+    if (init?.method === 'PUT') {
+      const headers = new Headers(response.headers);
+      headers.delete('etag');
+      return new Response(response.body, { status: response.status, headers });
+    }
+    return response;
+  };
   const progress: number[] = [];
   const smallResult = await uploadBackupToR2(smallFile, {
-    fetchImpl: scopedFetch,
+    fetchImpl: noEtagFetch,
     headers: () => ({ Authorization: 'Bearer test' }),
     onProgress: (p) => progress.push(p.uploadedParts),
   });
@@ -205,8 +250,9 @@ async function main() {
   assert.strictEqual(smallJob.completedClinics, 2);
   assert.strictEqual(smallJob.checksumVerified, true, 'checksum must be verified');
   assert.strictEqual(smallJob.source, 'r2');
+  assert.strictEqual(smallJob.partCount, 1, 'the server must complete from its own ListParts result when the browser sees no ETag');
   assert.deepStrictEqual(restored.sort(), ['clinic_0', 'clinic_1']);
-  console.log('PASS small backup: completed, checksum verified, 2 clinics restored');
+  console.log('PASS small backup without readable ETags (CORS hides them): completed via server-side ListParts, checksum verified, 2 clinics restored');
 
   // ---------- 2. large backup (multi-part) ----------
   restored.length = 0;
@@ -274,7 +320,7 @@ async function main() {
   const storage = getBackupStorage();
   assert.ok(storage, 'backup storage must be configured in this test');
   for (let i = 0; i < 5; i++) {
-    const key = `backups/2026-12-14/${String(i).padStart(2, '0')}-filler.json.gz`;
+    const key = buildBackupKey(`filler-${i}.json.gz`);
     objects.set(key, { body: Buffer.from('x'), lastModified: Date.now() + i });
   }
   const before = await listBackups(storage!);

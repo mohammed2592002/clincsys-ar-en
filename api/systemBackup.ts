@@ -19,6 +19,7 @@ import {
   createMultipartBackup,
   completeMultipartBackup,
   abortMultipartBackup,
+  listMultipartParts,
   headBackupObject,
   openBackupObject,
   pruneBackups,
@@ -462,8 +463,11 @@ export function installSystemBackup(app: any, deps: any) {
     if (!isBackupKey(key)) return res.status(400).json({ message: 'Invalid object key / مفتاح الملف غير صالح' });
     const uploadId = String(body?.uploadId || '');
     if (!uploadId) return res.status(400).json({ message: 'Missing upload id' });
-    const parts = Array.isArray(body?.parts) ? body.parts.map((p: any) => ({ partNumber: Number(p?.partNumber), etag: String(p?.etag || '') })) : [];
-    if (!parts.length || parts.length > BACKUP_MAX_PARTS) return res.status(400).json({ message: 'Invalid part list / قائمة الأجزاء غير صالحة' });
+    // Part ETags from the browser are only a hint: a browser cannot always read
+    // them (CORS may hide the ETag header), so the server asks R2 for the real
+    // part list and completes from that.
+    const clientParts = Array.isArray(body?.parts) ? body.parts.map((p: any) => ({ partNumber: Number(p?.partNumber), etag: String(p?.etag || '') })).filter((p: any) => Number.isFinite(p.partNumber) && p.partNumber > 0) : [];
+    if (clientParts.length > BACKUP_MAX_PARTS) return res.status(400).json({ message: 'Invalid part list / قائمة الأجزاء غير صالحة' });
     const expectedSha256 = typeof body?.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(body.sha256) ? body.sha256.toLowerCase() : null;
     const declaredBytes = Number(body?.size) || 0;
 
@@ -477,7 +481,24 @@ export function installSystemBackup(app: any, deps: any) {
 
     void (async () => {
       try {
-        await completeMultipartBackup(storage, key, uploadId, parts);
+        let partsToComplete: { partNumber: number; etag: string }[] = [];
+        try {
+          const listed = await listMultipartParts(storage, key, uploadId);
+          if (listed.length) {
+            job.partCount = listed.length;
+            job.uploadedPartsBytes = listed.reduce((sum, p) => sum + p.size, 0);
+            partsToComplete = listed.map((p) => ({ partNumber: p.partNumber, etag: p.etag }));
+          }
+        } catch (e: any) {
+          console.warn('[system-restore]', JSON.stringify({ id: job.id, stage: 'list-parts', error: e?.message }));
+        }
+        if (!partsToComplete.length) {
+          const usable = clientParts.filter((p: any) => p.etag);
+          if (!usable.length) throw Error('No uploaded parts found for this upload / لا توجد أجزاء مرفوعة لهذا الملف');
+          partsToComplete = usable;
+        }
+        if (partsToComplete.length > BACKUP_MAX_PARTS) throw Error('Too many parts / عدد الأجزاء كبير');
+        await completeMultipartBackup(storage, key, uploadId, partsToComplete);
         const head = await headBackupObject(storage, key);
         job.objectBytes = head.bytes;
         job.uploadedBytes = head.bytes;

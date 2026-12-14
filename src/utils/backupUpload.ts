@@ -79,9 +79,9 @@ async function putPart(url: string, chunk: Blob, doFetch: typeof fetch, signal?:
         const text = await response.text().catch(() => '');
         throw new Error(`Part upload failed (${response.status}) ${text.slice(0, 200)}`);
       }
-      const etag = response.headers.get('ETag') || response.headers.get('etag');
-      if (!etag) throw new Error('R2 did not return an ETag for the part (check the bucket CORS rule exposes ETag)');
-      return etag;
+      // A browser cannot read ETag unless the bucket's CORS rule exposes it.
+      // That is fine: the server completes the upload from R2's own part list.
+      return response.headers.get('ETag') || response.headers.get('etag') || '';
     } catch (error: any) {
       lastError = error;
       if (signal?.aborted) throw new Error('Upload cancelled / تم إلغاء الرفع');
@@ -120,7 +120,7 @@ export async function uploadBackupToR2(file: File, options: BackupUploadOptions 
     const buffer = await chunk.arrayBuffer();
     partHashes[part.partNumber - 1] = await sha256Hex(buffer);
     const etag = await putPart(part.url, new Blob([buffer], { type: 'application/gzip' }), doFetch, signal);
-    etags.push({ partNumber: part.partNumber, etag });
+    if (etag) etags.push({ partNumber: part.partNumber, etag });
     sentBytes += chunk.size;
     uploadedParts += 1;
     report();
