@@ -505,10 +505,27 @@ export default function SuperAdminDashboard({ saveSession, handleLogout }: Super
     loadSupportData();
     loadLandingData();
 
-    const interval = setInterval(() => {
-      fetchClinics();
-      fetchAnalyticsAndBroadcast();
-    }, 15000);
+    // One refresh at a time. The analytics request reads the whole appointments
+    // table on a large database, so a fixed 15s interval started a new request
+    // while the previous one was still running; those overlapping requests are
+    // what the database saw as several heavy scans at once. Waiting for the
+    // previous refresh keeps the same 15s cadence once a refresh finishes.
+    let stopped = false;
+    let running = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const refresh = async () => {
+      if (stopped) return;
+      if (!running) {
+        running = true;
+        try {
+          await Promise.all([fetchClinics(), fetchAnalyticsAndBroadcast()]);
+        } finally {
+          running = false;
+        }
+      }
+      if (!stopped) timer = setTimeout(refresh, 15000);
+    };
+    timer = setTimeout(refresh, 15000);
 
     const handleSync = () => {
       fetchClinics();
@@ -517,7 +534,8 @@ export default function SuperAdminDashboard({ saveSession, handleLogout }: Super
     window.addEventListener('clinic-sync', handleSync);
 
     return () => {
-      clearInterval(interval);
+      stopped = true;
+      if (timer) clearTimeout(timer);
       window.removeEventListener('clinic-sync', handleSync);
     };
   }, []);

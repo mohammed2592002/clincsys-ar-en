@@ -45,7 +45,8 @@
     "test:backup-r2": "esbuild tests/backup-r2.test.ts --bundle --platform=node --format=cjs --packages=external --outfile=dist-test/backup-r2.cjs && node dist-test/backup-r2.cjs",
     "test:restore-progress": "esbuild tests/restore-progress.test.ts --bundle --platform=node --format=cjs --packages=external --outfile=dist-test/restore-progress.cjs && node dist-test/restore-progress.cjs",
     "test:column-map": "tsx tests/column-map.test.ts",
-    "test:export-indexes": "tsx tests/export-indexes.test.ts"
+    "test:export-indexes": "tsx tests/export-indexes.test.ts",
+    "test:date-indexes": "tsx tests/date-indexes.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1108.0",

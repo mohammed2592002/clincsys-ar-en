@@ -1,6 +1,7 @@
 import {installRenewalsLog} from './renewalsLog';
 import {installLegacyReadIndexes} from './readIndexes';
 import {installExportIndexes} from './exportIndexes';
+import {installDateIndexes} from './dateIndexes';
 import {createBackupService} from './backup';
 import {installSyntheticRestore} from './syntheticRestore';
 import {installSystemBackup} from './systemBackup';
@@ -4476,6 +4477,7 @@ async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[CrownDent Server] Multi-Tenant Dental SaaS running on http://localhost:${PORT}`);
     startExportIndexInstaller();
+    startDateIndexInstaller();
   });
 }
 
@@ -4489,6 +4491,13 @@ if (!process.env.VERCEL && isMainFile) {
 // module when run directly, and server.ts which is the production entry.
 export function startExportIndexInstaller() {
   void installExportIndexes(dbClient).catch(e => console.warn('[export-indexes] skipped:', e?.message));
+}
+
+// Date lookup indexes for the superadmin dashboard's "today" counters. Same
+// startup path as the export indexes: after the server accepts requests, so a
+// big table's build never delays a deploy.
+export function startDateIndexInstaller() {
+  void installDateIndexes(dbClient).catch(e => console.warn('[date-indexes] skipped:', e?.message));
 }
 
 export { app, initDb, hashPassword, verifyPassword, isPasswordHashed };
