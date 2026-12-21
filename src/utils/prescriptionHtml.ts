@@ -53,8 +53,11 @@ export function generatePrescriptionHTML({
   // when the clinic actually saved one (never a hardcoded placeholder name).
   const clinicNameAr = clinic.nameAr || clinic.name || '';
   const clinicNameEn = clinic.nameEn || clinic.name || '';
-  const doctorNameAr = clinic.doctorName || '';
-  const doctorNameEn = clinic.doctorNameEn || clinic.doctorName || '';
+  // The header adds "د." / "Dr." itself, so a title saved inside the name is stripped.
+  const stripDoctorTitle = (name: string): string =>
+    name.replace(/^\s*(?:أ\.?\s*)?(?:د\.\s*|د\s+|Dr\.?\s+|Doctor\s+)/i, '').trim();
+  const doctorNameAr = stripDoctorTitle(clinic.doctorName || '');
+  const doctorNameEn = stripDoctorTitle(clinic.doctorNameEn || clinic.doctorName || '');
   const fontStyles = `<style>${CAIRO_FONT_CSS}</style>`;
 
   // Check if Custom Prescription Pad style is selected

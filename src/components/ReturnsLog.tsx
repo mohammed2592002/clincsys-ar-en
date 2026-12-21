@@ -1,13 +1,18 @@
 import { paymentMethodLabel } from '../utils/paymentMethods';
 import React, { useEffect, useMemo, useState } from "react";
+import { Printer } from "lucide-react";
 import { financeCommand } from "../dbClient";
+import { PrintPreviewModal } from './PrintPreviewModal';
+import { buildReturnsLogDocument } from '../utils/printDocuments';
 
 export default function ReturnsLog({
   clinicId,
   isEn,
+  clinic,
 }: {
   clinicId: string;
   isEn: boolean;
+  clinic?: any;
 }) {
   const [receipts, setReceipts] = useState<any[]>([]),
     [showRefund, setShowRefund] = useState(false),
@@ -96,6 +101,44 @@ export default function ReturnsLog({
       );
     })
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const [logHtml, setLogHtml] = useState("");
+
+  // Returns log sheet: prints the same range and type filter that is on screen.
+  const handlePrintLog = () => {
+    const periodLabel =
+      period === "today"
+        ? (isEn ? "Today" : "اليوم")
+        : period === "week"
+          ? (isEn ? "Last 7 days" : "آخر 7 أيام")
+          : period === "month"
+            ? (isEn ? "This month" : "هذا الشهر")
+            : (isEn ? "Custom range" : "فترة محددة");
+    setLogHtml(buildReturnsLogDocument({
+      isEn,
+      clinic: clinic || { name: '' },
+      printedAt: new Date().toLocaleString(isEn ? "en-GB" : "ar-EG"),
+      periodLabel: `${periodLabel}: ${range.start} ${isEn ? "to" : "إلى"} ${range.end}`,
+      typeLabel: type === "all" ? (isEn ? "All types" : "كل الأنواع") : (labels[type] || type),
+      refundTotal: sum("refund"),
+      rows: filtered.map((e: any) => ({
+        at: new Date(e.createdAt).toLocaleString(isEn ? "en-GB" : "ar-EG", {
+          timeZone: "Africa/Cairo",
+          day: "numeric",
+          month: "long",
+          year: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        patientName: e.title || "",
+        kind: labels[e.type] || e.type,
+        amount: Number(e.amount) || 0,
+        staff: e.actorName,
+        role: isEn && e.actorRole === 'المدير' ? 'Manager' : isEn && e.actorRole === 'موظف' ? 'Staff' : e.actorRole,
+        reason: e.reason,
+      })),
+    }));
+  };
+
   const sum = (kind: string) =>
     filtered
       .filter((e) => e.type === kind)
@@ -317,6 +360,15 @@ export default function ReturnsLog({
           onChange={(e) => setQuery(e.target.value)}
           className="border border-slate-200 bg-slate-50 rounded-xl p-2 text-xs min-w-0 w-full sm:w-auto basis-full sm:basis-auto flex-1"
         />
+        <button
+          type="button"
+          onClick={handlePrintLog}
+          className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition cursor-pointer"
+          title={isEn ? "Print returns log" : "طباعة سجل المرتجعات"}
+        >
+          <Printer className="h-4 w-4" />
+          <span>{isEn ? "Print log" : "طباعة السجل"}</span>
+        </button>
       </div>
       {error && (
         <p role="alert" className="bg-rose-50 text-rose-700 p-3 rounded-xl">
@@ -395,6 +447,15 @@ export default function ReturnsLog({
           ? "Every cancellation or financial deletion is recorded with the user name. Only actual refunds affect the refund total. Cancellation does not move cash."
           : "كل حذف أو إلغاء مالي يتسجل باسم المستخدم. إجمالي المرتجعات يحسب الفلوس المستردة فعليًا فقط. الإلغاء وحده لا يحرك فلوس الدرج."}
       </p>
+
+      <PrintPreviewModal
+        paper="A4"
+        language={isEn ? "en" : "ar"}
+        isOpen={!!logHtml}
+        onClose={() => setLogHtml("")}
+        title={isEn ? "Returns Log" : "سجل المرتجعات"}
+        htmlContent={logHtml}
+      />
     </section>
   );
 }

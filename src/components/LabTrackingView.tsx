@@ -18,7 +18,8 @@ import {
   Mail, 
   SlidersHorizontal,
   X,
-  RefreshCw
+  RefreshCw,
+  Printer
 } from 'lucide-react';
 import { dentalService } from '../services/dentalService';
 import { Patient, Appointment, Laboratory, LabOrder, LabWorkType } from '../types/dental';
@@ -27,6 +28,8 @@ import { useDialogs } from './DialogContext';
 import { checkSubscriptionBlocked } from '../utils/timeUtils';
 import { db, collection, addDoc } from '../dbClient';
 import { formatEgyptianPhoneInput, isValidEgyptianPhone, getEgyptianPhoneError } from '../utils/phoneUtils';
+import { PrintPreviewModal } from './PrintPreviewModal';
+import { buildLabOrderDocument } from '../utils/printDocuments';
 
 interface LabTrackingViewProps {
   clinic: { id: string } & Record<string, any>;
@@ -61,6 +64,41 @@ export default function LabTrackingView({ clinic, isDemoMode, isStaff, operatorN
   const [labFilter, setLabFilter] = useState<string>('all');
   const [timeFilter, setTimeFilter] = useState<'all' | 'delayed' | 'critical'>('all');
   const [ordersLimit, setOrdersLimit] = useState<number>(5);
+  const [labSheetHtml, setLabSheetHtml] = useState<string>('');
+
+  // Lab work order sheet: the paper the clinic hands to the laboratory with the case.
+  const handlePrintOrder = (order: LabOrder) => {
+    const cost = Number(order.cost) || 0;
+    const paid = Number(order.paidAmount) || 0;
+    const remaining = Math.max(0, cost - paid);
+    const paymentStatus: 'paid' | 'partial' | 'unpaid' = paid <= 0 ? 'unpaid' : remaining <= 0 ? 'paid' : 'partial';
+    const statusLabels: Record<string, string> = {
+      sent: isEn ? 'Sent' : 'تم الإرسال',
+      received: isEn ? 'Received' : 'تم الاستلام',
+      installed: isEn ? 'Installed' : 'تم التركيب',
+      cancelled: isEn ? 'Cancelled' : 'ملغي',
+    };
+    setLabSheetHtml(buildLabOrderDocument({
+      isEn,
+      clinic: clinic as any,
+      printedAt: new Date().toLocaleString(isEn ? 'en-GB' : 'ar-EG'),
+      patientName: order.patientName,
+      patientPhone: order.patientPhone,
+      doctorName: order.doctorName,
+      labName: order.laboratoryName,
+      workType: order.workType,
+      toothNumbers: order.toothNumbers,
+      shade: order.shadeColor,
+      sentDate: order.sentDate,
+      expectedDate: order.expectedDeliveryDate,
+      statusLabel: statusLabels[order.status] || order.status,
+      notes: order.notes,
+      cost,
+      paid,
+      remaining,
+      paymentStatus,
+    }));
+  };
 
   // Reset pagination on filter or search changes
   useEffect(() => {
@@ -1179,6 +1217,14 @@ export default function LabTrackingView({ clinic, isDemoMode, isStaff, operatorN
 
                               <div className="flex items-center gap-1 border border-slate-100 p-0.5 rounded-lg bg-slate-50/50">
                                 <button
+                                  onClick={() => handlePrintOrder(order)}
+                                  className="p-1 text-slate-500 hover:text-emerald-700 hover:bg-white rounded transition cursor-pointer"
+                                  title={isEn ? 'Print lab work order' : 'طباعة ورقة المعمل'}
+                                >
+                                  <Printer className="h-3.5 w-3.5" />
+                                </button>
+                                <div className="w-[1px] h-3 bg-slate-200" />
+                                <button
                                   onClick={() => handleEditOrder(order)}
                                   className="p-1 text-slate-500 hover:text-slate-800 hover:bg-white rounded transition cursor-pointer"
                                   title={isEn ? 'Edit' : 'تعديل'}
@@ -1912,6 +1958,15 @@ export default function LabTrackingView({ clinic, isDemoMode, isStaff, operatorN
           </div>
         )}
       </AnimatePresence>
+
+      <PrintPreviewModal
+        paper="A5"
+        language={isEn ? 'en' : 'ar'}
+        isOpen={!!labSheetHtml}
+        onClose={() => setLabSheetHtml('')}
+        title={isEn ? 'Lab Work Order' : 'ورقة المعمل'}
+        htmlContent={labSheetHtml}
+      />
 
     </div>
   );

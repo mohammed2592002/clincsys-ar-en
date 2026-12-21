@@ -40,7 +40,7 @@ import { formatTimeTo12Hour } from './InteractiveCalendar';
 import { useDialogs } from './DialogContext';
 import { PrintPreviewModal } from './PrintPreviewModal';
 import { resolveProcedureBreakdown, cleanNotes, getToothInfo } from '../utils';
-import { buildInvoiceDocument, buildShiftReportDocument } from '../utils/printDocuments';
+import { buildInvoiceDocument, buildShiftReportDocument, buildDuesDocument } from '../utils/printDocuments';
 
 interface ClinicFinancialsProps {
   clinic: Clinic;
@@ -1271,6 +1271,8 @@ export default function ClinicFinancials({
     });
   }, [printInvoiceData, invoiceReceipts, isEn, clinic]);
 
+  const [duesPrintHtml, setDuesPrintHtml] = React.useState<string>('');
+
   const shiftPrintHtml = React.useMemo(() => {
     if (!printShiftData) return '';
     const d: any = printShiftData;
@@ -1344,6 +1346,40 @@ export default function ClinicFinancials({
     });
   }, [printShiftData, activeMethodsList, isEn, clinic]);
 
+  // Outstanding dues sheet: prints exactly the filtered list shown on this tab.
+  const handlePrintDues = () => {
+    const fmtDay = (value: string) => {
+      const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(value || '');
+      return m ? `${m[3]}/${m[2]}/${m[1]}` : (value || '');
+    };
+    const rows = (filteredInstallmentPatients as any[]).map((row) => {
+      const apps = [...((row.appointments as any[]) || [])].sort((a: any, b: any) =>
+        String(a.date || '').localeCompare(String(b.date || '')),
+      );
+      const lastDate = apps.length ? String(apps[apps.length - 1].date || '') : '';
+      return {
+        patientName: row.patientName,
+        phone: row.patientPhone,
+        sessionDate: fmtDay(lastDate),
+        total: Number(row.totalPrice) || 0,
+        paid: Number(row.totalPaid) || 0,
+        remaining: Number(row.totalRemaining) || 0,
+      };
+    });
+    const periodLabel = installmentsFilterPeriod === 'today'
+      ? (isEn ? 'Today' : 'اليوم')
+      : installmentsFilterPeriod === 'month'
+        ? (isEn ? 'This month' : 'هذا الشهر')
+        : (isEn ? 'All periods' : 'كل الفترات');
+    setDuesPrintHtml(buildDuesDocument({
+      isEn: !!isEn,
+      clinic: clinic as any,
+      printedAt: new Date().toLocaleString(isEn ? 'en-GB' : 'ar-EG'),
+      periodLabel: `${periodLabel} — ${isEn ? 'balances on completed sessions' : 'المتبقي على جلسات مكتملة'}`,
+      rows,
+    }));
+  };
+
   return (
     <div className="space-y-6 font-sans">
       
@@ -1365,6 +1401,15 @@ export default function ClinicFinancials({
         onClose={() => setPrintShiftData(null)}
         title={isEn ? 'Full Shift Closing Report' : 'تقرير إغلاق الوردية الشامل (الشيفت واليومية المالية)'}
         htmlContent={shiftPrintHtml}
+      />
+
+      <PrintPreviewModal
+        paper="A4"
+        language={isEn ? 'en' : 'ar'}
+        isOpen={!!duesPrintHtml}
+        onClose={() => setDuesPrintHtml('')}
+        title={isEn ? 'Outstanding Installments' : 'كشف المستحقات'}
+        htmlContent={duesPrintHtml}
       />
 
       {/* Screen Title Block */}
@@ -1465,7 +1510,7 @@ export default function ClinicFinancials({
         </div>
       </div>
 
-      {activeTab==='returns' && <ReturnsLog clinicId={clinic.id} isEn={!!isEn} />}
+      {activeTab==='returns' && <ReturnsLog clinicId={clinic.id} isEn={!!isEn} clinic={clinic} />}
 
       {activeShift?.needsSettlement&&<div role="alert" className="rounded-xl bg-amber-50 border border-amber-200 p-4 text-xs font-bold text-amber-800">{isEn?'This drawer needs manual settlement. No shift was automatically closed and no balance was reset.':'هذا الدرج محتاج تسوية يدوية. لم تُقفل أي وردية تلقائيًا ولم يتم تصفير أي رصيد.'}{activeShift.conflictingShifts>1&&(isEn?' Conflicting open shifts: collections are blocked until settlement.':' توجد ورديات مفتوحة متعارضة: التحصيل موقوف لحين التسوية.')}</div>}
       {activeTab==='shift_closure'&&<OfflineCommands isEn={!!isEn} shiftId={activeShift?.id||'unassigned'}/>}
@@ -2392,6 +2437,16 @@ export default function ClinicFinancials({
                   className="w-full pl-3 pr-9 py-2 border border-slate-200 rounded-full text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500 font-bold bg-white shadow-sm"
                 />
               </div>
+
+              <button
+                type="button"
+                onClick={handlePrintDues}
+                className="flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition cursor-pointer shadow-sm"
+                title={isEn ? 'Print outstanding installments' : 'طباعة كشف المستحقات'}
+              >
+                <Printer className="h-4 w-4" />
+                <span>{isEn ? 'Print statement' : 'طباعة الكشف'}</span>
+              </button>
             </div>
 
             {/* Patient installment cards */}

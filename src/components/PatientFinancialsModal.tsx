@@ -11,7 +11,7 @@ import { formatTimeTo12Hour } from './InteractiveCalendar';
 import { useDialogs } from './DialogContext';
 import { PrintPreviewModal } from './PrintPreviewModal';
 import { resolveProcedureBreakdown } from '../utils';
-import { buildReceiptDocument } from '../utils/printDocuments';
+import { buildReceiptDocument, buildPatientStatementDocument, StatementPrintRow } from '../utils/printDocuments';
 import { ToothBadge } from './ToothBadge';
 
 interface PatientFinancialsModalProps {
@@ -265,6 +265,7 @@ export default function PatientFinancialsModal({
       notes: printingApp.notes,
     });
   }, [printingApp, receiptLedger, clinic, isEn, patientName, patientPhone]);
+  const [statementHtml, setStatementHtml] = useState<string>('');
   const fetchFinancialRecords = async () => {
     if (!clinicId || (!patientId && !patientName)) return;
     setLoading(true);
@@ -441,6 +442,47 @@ export default function PatientFinancialsModal({
     }, 50);
   };
 
+  // Patient statement: the whole ledger on one sheet, sessions and payments in date order.
+  const handlePrintStatement = () => {
+    const fmtDay = (value: string) => {
+      const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(value || '');
+      return m ? `${m[3]}/${m[2]}/${m[1]}` : (value || '');
+    };
+    const rows: StatementPrintRow[] = [];
+    const ordered = [...appointments].sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+    ordered.forEach((app) => {
+      const sessionDate = app.date || '';
+      rows.push({
+        sortKey: `${sessionDate} 0`,
+        date: fmtDay(sessionDate),
+        description: app.treatmentType || (isEn ? 'Treatment session' : 'جلسة علاجية'),
+        charge: Number(app.price) || 0,
+        paid: 0,
+      });
+      getAppointmentPayments(app).forEach((pay: any) => {
+        const when = pay.date || sessionDate;
+        rows.push({
+          sortKey: `${when} 1`,
+          date: fmtDay(when),
+          description: `${isEn ? 'Payment' : 'دفعة'} — ${paymentMethodLabel(pay.paymentMethod, isEn)}`,
+          charge: 0,
+          paid: Number(pay.amount) || 0,
+        });
+      });
+    });
+    const todayLabel = new Date().toLocaleDateString(isEn ? 'en-GB' : 'ar-EG');
+    setStatementHtml(buildPatientStatementDocument({
+      isEn,
+      clinic: (clinic || clinicData || { name: '' }) as any,
+      printedAt: new Date().toLocaleString(isEn ? 'en-GB' : 'ar-EG'),
+      patientName,
+      patientPhone,
+      periodLabel: isEn ? `All activity to ${todayLabel}` : `كل الحركات حتى ${todayLabel}`,
+      sessionsCount: ordered.length,
+      rows,
+    }));
+  };
+
   return (
     <AnimatePresence>
       {isOpen && (
@@ -484,6 +526,16 @@ export default function PatientFinancialsModal({
                     <span className={`font-mono text-sm font-black ${embedded ? "text-amber-700" : "text-amber-200"}`}>{patientPoints}</span>
                   </div>
                 )}
+
+                <button
+                  type="button"
+                  onClick={handlePrintStatement}
+                  className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition cursor-pointer ${embedded ? "bg-white text-emerald-700 border-emerald-200 hover:bg-emerald-50" : "bg-emerald-500/10 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20"}`}
+                  title={isEn ? 'Print patient statement' : 'طباعة كشف حساب المريض'}
+                >
+                  <Printer className="h-4 w-4" />
+                  <span>{isEn ? 'Statement' : 'كشف حساب'}</span>
+                </button>
 
                 <button
                   type="button"
@@ -1226,6 +1278,15 @@ export default function PatientFinancialsModal({
             onClose={() => setPrintingApp(null)}
             title={isEn ? "Payment Receipt & Due Balance" : "إيصال تحصيل ومستحقات مالية"}
             htmlContent={receiptPrintHtml}
+          />
+
+          <PrintPreviewModal
+            paper="A4"
+            language={isEn ? 'en' : 'ar'}
+            isOpen={!!statementHtml}
+            onClose={() => setStatementHtml('')}
+            title={isEn ? 'Patient Statement' : 'كشف حساب مريض'}
+            htmlContent={statementHtml}
           />
         </motion.div>
       )}

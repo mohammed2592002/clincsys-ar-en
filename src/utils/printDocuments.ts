@@ -129,11 +129,15 @@ const clinicName = (clinic: PrintClinic, isEn: boolean) =>
 const clinicSubtitle = (clinic: PrintClinic, isEn: boolean) =>
   (isEn ? clinic.doctorSpecialtyEn : clinic.doctorSpecialtyAr) || '';
 
-const clinicDoctor = (clinic: PrintClinic, isEn: boolean) =>
-  (isEn ? clinic.doctorNameEn || clinic.doctorName : clinic.doctorName) || '';
+/** Clinics often save the title with the name ("د. أحمد"); the header adds it itself. */
+const stripDoctorTitle = (name: string): string =>
+  name.replace(/^\s*(?:أ\.?\s*)?(?:د\.\s*|د\s+|Dr\.?\s+|Doctor\s+)/i, '').trim();
 
-// No logo saved means nothing in that spot - never a placeholder box. The
-// clinic name carries the header on its own.
+const clinicDoctor = (clinic: PrintClinic, isEn: boolean) =>
+  stripDoctorTitle((isEn ? clinic.doctorNameEn || clinic.doctorName : clinic.doctorName) || '');
+
+// No logo means no logo: an empty placeholder box on a clinic's own paperwork
+// reads as a printing fault, so the header simply closes up without one.
 const logoBlock = (clinic: PrintClinic) =>
   clinic.logoUrl && clinic.logoUrl.trim() !== ''
     ? `<img src="${escapeHtml(clinic.logoUrl)}" alt="" class="logo">`
@@ -564,6 +568,394 @@ export function buildShiftReportDocument(data: ShiftReportData): string {
     language: isEn ? 'en' : 'ar',
     paper: 'A4',
     css: SHIFT_CSS,
+    body,
+  });
+}
+
+/* ------------------------------------------------------------------ *
+ * Lab work order, patient statement, outstanding dues, returns log.
+ * Same pipeline as the documents above: one self-contained HTML string,
+ * embedded font, no network, row-safe tables, Arabic and English.
+ * ------------------------------------------------------------------ */
+
+export interface LabOrderPrintData {
+  isEn: boolean;
+  clinic: PrintClinic;
+  printedAt: string;
+  patientName: string;
+  patientPhone?: string;
+  doctorName?: string;
+  labName: string;
+  workType: string;
+  toothNumbers?: string;
+  shade?: string;
+  sentDate?: string;
+  expectedDate?: string;
+  statusLabel: string;
+  notes?: string;
+  cost: number;
+  paid: number;
+  remaining: number;
+  paymentStatus: 'paid' | 'partial' | 'unpaid';
+}
+
+export function buildLabOrderDocument(data: LabOrderPrintData): string {
+  const { isEn, clinic } = data;
+  const statusTone =
+    data.paymentStatus === 'paid' ? '#047857' : data.paymentStatus === 'partial' ? '#1d4ed8' : '#b45309';
+  const statusLabel =
+    data.paymentStatus === 'paid'
+      ? L(isEn, 'مدفوع', 'Paid')
+      : data.paymentStatus === 'partial'
+        ? L(isEn, 'مدفوع جزئياً', 'Part paid')
+        : L(isEn, 'غير مدفوع', 'Unpaid');
+
+  const fields: Array<[string, string]> = [
+    [L(isEn, 'المريض:', 'Patient:'), data.patientName || ''],
+    [L(isEn, 'الهاتف:', 'Phone:'), data.patientPhone || L(isEn, 'غير مسجل', 'Not recorded')],
+    [L(isEn, 'الطبيب المعالج:', 'Treating doctor:'), data.doctorName || ''],
+    [L(isEn, 'المعمل:', 'Laboratory:'), data.labName || ''],
+    [L(isEn, 'نوع العمل:', 'Work type:'), data.workType || ''],
+    [L(isEn, 'أرقام الأسنان:', 'Tooth numbers:'), data.toothNumbers || '—'],
+    [L(isEn, 'اللون / الخامة:', 'Shade / material:'), data.shade || '—'],
+    [L(isEn, 'تاريخ الإرسال:', 'Date sent:'), data.sentDate || '—'],
+    [L(isEn, 'الاستلام المتوقع:', 'Expected return:'), data.expectedDate || '—'],
+    [L(isEn, 'حالة الأمر:', 'Order status:'), data.statusLabel || ''],
+  ];
+
+  const body = `
+  <div class="doc">
+    <div class="hdr">
+      <div class="hdr-main">
+        <div class="clinic-name">${escapeHtml(clinicName(clinic, isEn))}</div>
+        ${clinicSubtitle(clinic, isEn) ? `<div class="clinic-sub">${escapeHtml(clinicSubtitle(clinic, isEn))}</div>` : ''}
+        ${contactLines(clinic, isEn)}
+      </div>
+      ${logoBlock(clinic)}
+    </div>
+
+    <div class="doc-title">${escapeHtml(L(isEn, 'ورقة المعمل', 'Lab Work Order'))}</div>
+    <div class="doc-sub">${escapeHtml(L(isEn, 'أمر شغل تركيبات — يُسلَّم مع الحالة إلى المعمل', 'Restoration work order — handed to the laboratory with the case'))}</div>
+
+    <div class="kv">
+      ${fields.map(([k, v]) => `<div><span class="k">${escapeHtml(k)}</span> <span class="v" dir="auto">${escapeHtml(v)}</span></div>`).join('')}
+    </div>
+
+    <div class="box" style="min-height:16mm">
+      <div class="box-title">${escapeHtml(L(isEn, 'وصف العمل وملاحظات المعمل', 'Work description & lab notes'))}</div>
+      ${data.notes && data.notes.trim() !== ''
+        ? `<div dir="auto">${escapeHtml(data.notes)}</div>`
+        : `<div class="muted">${escapeHtml(L(isEn, 'لا توجد ملاحظات مسجلة على هذا الأمر.', 'No notes recorded on this order.'))}</div>`}
+    </div>
+
+    <div class="box" style="margin-top:3mm">
+      <div class="box-title">${escapeHtml(L(isEn, 'حساب المعمل', 'Laboratory account'))}</div>
+      <div class="totals" style="width:100%;margin-top:0">
+        <div class="row"><span>${escapeHtml(L(isEn, 'حالة الدفع', 'Payment status'))}</span><span style="font-weight:800;color:${statusTone}">${escapeHtml(statusLabel)}</span></div>
+        <div class="row"><span>${escapeHtml(L(isEn, 'تكلفة التركيبة', 'Restoration cost'))}</span><span>${escapeHtml(printMoney(data.cost, isEn))}</span></div>
+        <div class="row paid"><span>${escapeHtml(L(isEn, 'المدفوع للمعمل', 'Paid to the lab'))}</span><span>${escapeHtml(printMoney(data.paid, isEn))}</span></div>
+        <div class="row due"><span>${escapeHtml(L(isEn, 'المتبقي للمعمل', 'Remaining to the lab'))}</span><span>${escapeHtml(printMoney(data.remaining, isEn))}</span></div>
+      </div>
+    </div>
+
+    <div class="sign">
+      <div><span class="sign-label">${escapeHtml(L(isEn, 'توقيع الطبيب', 'Doctor signature'))}</span><span class="sign-line"></span></div>
+      <div><span class="sign-label">${escapeHtml(L(isEn, 'توقيع / ختم المعمل', 'Laboratory signature & stamp'))}</span><span class="sign-line"></span></div>
+      <div class="meta">${escapeHtml(L(isEn, 'طُبع في', 'Printed'))}<br>${escapeHtml(data.printedAt)}</div>
+    </div>
+  </div>`;
+
+  return buildPrintDocument({
+    title: L(isEn, 'ورقة المعمل', 'Lab Work Order'),
+    language: isEn ? 'en' : 'ar',
+    paper: 'A5',
+    body,
+  });
+}
+
+export interface StatementPrintRow {
+  /** Sortable ISO date (YYYY-MM-DD); rows are ordered by it. */
+  sortKey?: string;
+  /** Display date. */
+  date: string;
+  description: string;
+  charge: number;
+  paid: number;
+}
+
+export interface PatientStatementPrintData {
+  isEn: boolean;
+  clinic: PrintClinic;
+  printedAt: string;
+  patientName: string;
+  patientPhone?: string;
+  fileNumber?: string;
+  periodLabel: string;
+  sessionsCount: number;
+  rows: StatementPrintRow[];
+}
+
+export function buildPatientStatementDocument(data: PatientStatementPrintData): string {
+  const { isEn, clinic } = data;
+  const ordered = [...data.rows].sort((a, b) =>
+    String(a.sortKey || '').localeCompare(String(b.sortKey || '')),
+  );
+
+  let balance = 0;
+  const body_rows = ordered
+    .map((r) => {
+      balance += (Number(r.charge) || 0) - (Number(r.paid) || 0);
+      return `<tr>
+        <td class="center" dir="auto">${escapeHtml(r.date)}</td>
+        <td dir="auto">${escapeHtml(r.description)}</td>
+        <td class="num">${r.charge ? escapeHtml(printMoney(r.charge, isEn)) : '—'}</td>
+        <td class="num">${r.paid ? escapeHtml(printMoney(r.paid, isEn)) : '—'}</td>
+        <td class="num">${escapeHtml(printMoney(balance, isEn))}</td>
+      </tr>`;
+    })
+    .join('');
+
+  const charged = ordered.reduce((s, r) => s + (Number(r.charge) || 0), 0);
+  const paid = ordered.reduce((s, r) => s + (Number(r.paid) || 0), 0);
+
+  const patientFields: Array<[string, string]> = [
+    [L(isEn, 'المريض:', 'Patient:'), data.patientName || ''],
+    [L(isEn, 'الهاتف:', 'Phone:'), data.patientPhone || L(isEn, 'غير مسجل', 'Not recorded')],
+  ];
+  if (data.fileNumber && data.fileNumber.trim() !== '') {
+    patientFields.push([L(isEn, 'رقم الملف:', 'File no.:'), data.fileNumber]);
+  }
+  patientFields.push([L(isEn, 'عدد الجلسات:', 'Sessions:'), printNumber(data.sessionsCount)]);
+
+  const body = `
+  <div class="doc">
+    <div class="hdr">
+      <div class="hdr-main">
+        <div class="clinic-name">${escapeHtml(clinicName(clinic, isEn))}</div>
+        ${clinicSubtitle(clinic, isEn) ? `<div class="clinic-sub">${escapeHtml(clinicSubtitle(clinic, isEn))}</div>` : ''}
+        ${contactLines(clinic, isEn)}
+      </div>
+      ${logoBlock(clinic)}
+    </div>
+
+    <div class="doc-title">${escapeHtml(L(isEn, 'كشف حساب مريض', 'Patient Statement'))}</div>
+    <div class="doc-sub">${escapeHtml(data.periodLabel)}</div>
+
+    <div class="kv">
+      ${patientFields.map(([k, v]) => `<div><span class="k">${escapeHtml(k)}</span> <span class="v" dir="auto">${escapeHtml(v)}</span></div>`).join('')}
+    </div>
+
+    <table class="t">
+      <thead><tr>
+        <th style="width:22mm" class="center">${escapeHtml(L(isEn, 'التاريخ', 'Date'))}</th>
+        <th>${escapeHtml(L(isEn, 'البيان', 'Description'))}</th>
+        <th style="width:26mm" class="num">${escapeHtml(L(isEn, 'مدين', 'Charged'))}</th>
+        <th style="width:26mm" class="num">${escapeHtml(L(isEn, 'دائن (مدفوع)', 'Paid'))}</th>
+        <th style="width:26mm" class="num">${escapeHtml(L(isEn, 'الرصيد', 'Balance'))}</th>
+      </tr></thead>
+      <tbody>${body_rows || `<tr><td colspan="5" class="center muted">${escapeHtml(L(isEn, 'لا توجد حركات في هذه الفترة', 'No activity in this period'))}</td></tr>`}</tbody>
+    </table>
+
+    <div class="totals">
+      <div class="row"><span>${escapeHtml(L(isEn, 'إجمالي المستحق', 'Total charged'))}</span><span>${escapeHtml(printMoney(charged, isEn))}</span></div>
+      <div class="row paid"><span>${escapeHtml(L(isEn, 'إجمالي المدفوع', 'Total paid'))}</span><span>${escapeHtml(printMoney(paid, isEn))}</span></div>
+      <div class="row due"><span>${escapeHtml(L(isEn, 'المتبقي', 'Remaining'))}</span><span>${escapeHtml(printMoney(charged - paid, isEn))}</span></div>
+    </div>
+
+    <div class="sign">
+      <div><span class="sign-label">${escapeHtml(L(isEn, 'توقيع الاستقبال', 'Reception signature'))}</span><span class="sign-line"></span></div>
+      <div><span class="sign-label">${escapeHtml(L(isEn, 'توقيع الطبيب', 'Doctor signature'))}</span><span class="sign-line"></span></div>
+      <div class="meta">${escapeHtml(L(isEn, 'طُبع في', 'Printed'))}<br>${escapeHtml(data.printedAt)}</div>
+    </div>
+  </div>`;
+
+  return buildPrintDocument({
+    title: L(isEn, 'كشف حساب مريض', 'Patient Statement'),
+    language: isEn ? 'en' : 'ar',
+    paper: 'A4',
+    body,
+  });
+}
+
+export interface DuesPrintRow {
+  patientName: string;
+  phone?: string;
+  sessionDate?: string;
+  total: number;
+  paid: number;
+  remaining: number;
+}
+
+export interface DuesPrintData {
+  isEn: boolean;
+  clinic: PrintClinic;
+  printedAt: string;
+  periodLabel: string;
+  rows: DuesPrintRow[];
+}
+
+export function buildDuesDocument(data: DuesPrintData): string {
+  const { isEn, clinic } = data;
+  const rows = [...data.rows].sort((a, b) => (Number(b.remaining) || 0) - (Number(a.remaining) || 0));
+  const totalDue = rows.reduce((s, r) => s + (Number(r.remaining) || 0), 0);
+  const totalCharged = rows.reduce((s, r) => s + (Number(r.total) || 0), 0);
+  const totalPaid = rows.reduce((s, r) => s + (Number(r.paid) || 0), 0);
+
+  const body_rows = rows
+    .map(
+      (r, i) => `<tr>
+        <td class="center">${i + 1}</td>
+        <td dir="auto">${escapeHtml(r.patientName)}</td>
+        <td class="center">${escapeHtml(r.phone || '—')}</td>
+        <td class="center">${escapeHtml(r.sessionDate || '—')}</td>
+        <td class="num">${escapeHtml(printMoney(r.total, isEn))}</td>
+        <td class="num">${escapeHtml(printMoney(r.paid, isEn))}</td>
+        <td class="num"><b>${escapeHtml(printMoney(r.remaining, isEn))}</b></td>
+      </tr>`,
+    )
+    .join('');
+
+  const body = `
+  <div class="doc">
+    <div class="hdr">
+      <div class="hdr-main">
+        <div class="clinic-name">${escapeHtml(clinicName(clinic, isEn))}</div>
+        ${clinicSubtitle(clinic, isEn) ? `<div class="clinic-sub">${escapeHtml(clinicSubtitle(clinic, isEn))}</div>` : ''}
+        ${contactLines(clinic, isEn)}
+      </div>
+      ${logoBlock(clinic)}
+    </div>
+
+    <div class="doc-title">${escapeHtml(L(isEn, 'كشف المستحقات', 'Outstanding Installments'))}</div>
+    <div class="doc-sub">${escapeHtml(data.periodLabel)}</div>
+
+    <div class="kv">
+      <div><span class="k">${escapeHtml(L(isEn, 'عدد المرضى:', 'Patients:'))}</span> <span class="v">${escapeHtml(printNumber(rows.length))}</span></div>
+      <div><span class="k">${escapeHtml(L(isEn, 'إجمالي المستحقات:', 'Total outstanding:'))}</span> <span class="v">${escapeHtml(printMoney(totalDue, isEn))}</span></div>
+    </div>
+
+    <table class="t">
+      <thead><tr>
+        <th style="width:10mm" class="center">#</th>
+        <th>${escapeHtml(L(isEn, 'اسم المريض', 'Patient'))}</th>
+        <th style="width:26mm" class="center">${escapeHtml(L(isEn, 'الهاتف', 'Phone'))}</th>
+        <th style="width:24mm" class="center">${escapeHtml(L(isEn, 'تاريخ الجلسة', 'Session date'))}</th>
+        <th style="width:26mm" class="num">${escapeHtml(L(isEn, 'إجمالي الجلسة', 'Session total'))}</th>
+        <th style="width:24mm" class="num">${escapeHtml(L(isEn, 'المدفوع', 'Paid'))}</th>
+        <th style="width:26mm" class="num">${escapeHtml(L(isEn, 'المتبقي', 'Remaining'))}</th>
+      </tr></thead>
+      <tbody>${body_rows || `<tr><td colspan="7" class="center muted">${escapeHtml(L(isEn, 'لا توجد مستحقات في هذه الفترة', 'No outstanding balances in this period'))}</td></tr>`}</tbody>
+      ${rows.length ? `<tfoot><tr>
+        <td colspan="4" style="text-align:start;font-weight:800">${escapeHtml(L(isEn, 'الإجمالي المستحق', 'Total outstanding'))}</td>
+        <td class="num">${escapeHtml(printMoney(totalCharged, isEn))}</td>
+        <td class="num">${escapeHtml(printMoney(totalPaid, isEn))}</td>
+        <td class="num"><b>${escapeHtml(printMoney(totalDue, isEn))}</b></td>
+      </tr></tfoot>` : ''}
+    </table>
+
+    <div class="foot-note">${escapeHtml(L(isEn, 'يشمل المرضى الذين عليهم متبقي على جلسات مكتملة فقط، مرتبين بالأكبر مستحقاً.', 'Includes only patients with a balance on completed sessions, largest balance first.'))}</div>
+
+    <div class="sign">
+      <div><span class="sign-label">${escapeHtml(L(isEn, 'توقيع الاستقبال', 'Reception signature'))}</span><span class="sign-line"></span></div>
+      <div><span class="sign-label">${escapeHtml(L(isEn, 'توقيع مدير العيادة', 'Clinic manager signature'))}</span><span class="sign-line"></span></div>
+      <div class="meta">${escapeHtml(L(isEn, 'طُبع في', 'Printed'))}<br>${escapeHtml(data.printedAt)}</div>
+    </div>
+  </div>`;
+
+  return buildPrintDocument({
+    title: L(isEn, 'كشف المستحقات', 'Outstanding Installments'),
+    language: isEn ? 'en' : 'ar',
+    paper: 'A4',
+    body,
+  });
+}
+
+export interface ReturnsPrintRow {
+  at: string;
+  patientName: string;
+  kind: string;
+  amount: number;
+  staff?: string;
+  role?: string;
+  reason?: string;
+}
+
+export interface ReturnsLogPrintData {
+  isEn: boolean;
+  clinic: PrintClinic;
+  printedAt: string;
+  periodLabel: string;
+  typeLabel: string;
+  refundTotal: number;
+  rows: ReturnsPrintRow[];
+}
+
+export function buildReturnsLogDocument(data: ReturnsLogPrintData): string {
+  const { isEn, clinic } = data;
+
+  const body_rows = data.rows
+    .map(
+      (r) => `<tr>
+        <td class="center" dir="auto">${escapeHtml(r.at)}</td>
+        <td dir="auto">${escapeHtml(r.patientName)}</td>
+        <td class="center" dir="auto">${escapeHtml(r.kind)}</td>
+        <td class="num">${escapeHtml(printMoney(r.amount, isEn))}</td>
+        <td class="center" dir="auto">${escapeHtml(r.staff || '')}${r.role ? ` <span class="muted">(${escapeHtml(r.role)})</span>` : ''}</td>
+        <td dir="auto">${escapeHtml(r.reason || '—')}</td>
+      </tr>`,
+    )
+    .join('');
+
+  const body = `
+  <div class="doc">
+    <div class="hdr">
+      <div class="hdr-main">
+        <div class="clinic-name">${escapeHtml(clinicName(clinic, isEn))}</div>
+        ${clinicSubtitle(clinic, isEn) ? `<div class="clinic-sub">${escapeHtml(clinicSubtitle(clinic, isEn))}</div>` : ''}
+        ${contactLines(clinic, isEn)}
+      </div>
+      ${logoBlock(clinic)}
+    </div>
+
+    <div class="doc-title">${escapeHtml(L(isEn, 'سجل المرتجعات', 'Returns Log'))}</div>
+    <div class="doc-sub">${escapeHtml(data.periodLabel)} — ${escapeHtml(data.typeLabel)}</div>
+
+    <div class="kv">
+      <div><span class="k">${escapeHtml(L(isEn, 'عدد العمليات:', 'Operations:'))}</span> <span class="v">${escapeHtml(printNumber(data.rows.length))}</span></div>
+      <div><span class="k">${escapeHtml(L(isEn, 'إجمالي المبالغ المستردة فعلياً:', 'Actual refunds total:'))}</span> <span class="v">${escapeHtml(printMoney(data.refundTotal, isEn))}</span></div>
+    </div>
+
+    <table class="t">
+      <thead><tr>
+        <th style="width:28mm" class="center">${escapeHtml(L(isEn, 'التاريخ والوقت', 'Date & time'))}</th>
+        <th style="width:34mm">${escapeHtml(L(isEn, 'المريض', 'Patient'))}</th>
+        <th style="width:22mm" class="center">${escapeHtml(L(isEn, 'نوع العملية', 'Operation'))}</th>
+        <th style="width:22mm" class="num">${escapeHtml(L(isEn, 'المبلغ', 'Amount'))}</th>
+        <th style="width:32mm" class="center">${escapeHtml(L(isEn, 'تمت بواسطة', 'Performed by'))}</th>
+        <th>${escapeHtml(L(isEn, 'السبب', 'Reason'))}</th>
+      </tr></thead>
+      <tbody>${body_rows || `<tr><td colspan="6" class="center muted">${escapeHtml(L(isEn, 'لا توجد عمليات في هذه الفترة', 'No operations in this range'))}</td></tr>`}</tbody>
+    </table>
+
+    <div class="box">
+      <div class="box-title">${escapeHtml(L(isEn, 'إجمالي الفترة', 'Period total'))}</div>
+      <div style="display:flex;justify-content:space-between;gap:6mm">
+        <span class="muted">${escapeHtml(L(isEn, 'الاسترداد الفعلي فقط يحرّك الدرج، والإلغاء وحده لا يُحتسب في الإجمالي.', 'Only actual refunds move cash; a cancellation alone is not counted.'))}</span>
+        <b>${escapeHtml(printMoney(data.refundTotal, isEn))}</b>
+      </div>
+    </div>
+
+    <div class="sign">
+      <div><span class="sign-label">${escapeHtml(L(isEn, 'توقيع المسؤول', 'Officer signature'))}</span><span class="sign-line"></span></div>
+      <div><span class="sign-label">${escapeHtml(L(isEn, 'توقيع مدير العيادة', 'Clinic manager signature'))}</span><span class="sign-line"></span></div>
+      <div class="meta">${escapeHtml(L(isEn, 'طُبع في', 'Printed'))}<br>${escapeHtml(data.printedAt)}</div>
+    </div>
+  </div>`;
+
+  return buildPrintDocument({
+    title: L(isEn, 'سجل المرتجعات', 'Returns Log'),
+    language: isEn ? 'en' : 'ar',
+    paper: 'A4',
     body,
   });
 }
