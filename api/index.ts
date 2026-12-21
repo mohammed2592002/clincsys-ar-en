@@ -3448,6 +3448,17 @@ function buildR2FileKey(rawClinicId?: string, rawCategory?: string, rawFolder?: 
   return `${uploadKeyPrefix(cleanClinicId)}${cleanCategory}/${cleanName}`;
 }
 
+// Records an uploaded object in the files table. `files` is keyed by path. The write runs inside
+// clinicMutation's transaction, where execute() skips the SQLite->Postgres rewrite of
+// `INSERT OR REPLACE`, so the Postgres form is built here explicitly - the same ON CONFLICT
+// pattern the document write path uses.
+function upsertFileRow(clinicId: string, filePath: string, mimeType: string) {
+  const sql = dbClient.getIsPostgres()
+    ? `INSERT INTO files (path, mimeType, data, clinicId) VALUES (?, ?, ?, ?) ON CONFLICT (path) DO UPDATE SET mimeType = EXCLUDED.mimeType, clinicId = EXCLUDED.clinicId`
+    : `INSERT OR REPLACE INTO files (path, mimeType, data, clinicId) VALUES (?, ?, ?, ?)`;
+  return clinicMutation(clinicId, () => dbClient.execute({ sql, args: [filePath, mimeType, '', clinicId] }));
+}
+
 // Cloudflare R2 Direct Upload Presigned URL Generator
 app.post('/api/get-upload-url', async (req, res) => {
   const auth = await getRequestAuth(req);
@@ -3550,10 +3561,7 @@ app.post('/api/confirm-upload', async (req, res) => {
     const { publicUrlBase } = getR2ClientConfig();
     const publicUrl = `${publicUrlBase}/${fileKey}`;
 
-    await clinicMutation(owner.clinicId,()=>dbClient.execute({
-      sql: `INSERT OR REPLACE INTO files (path, mimeType, data, clinicId) VALUES (?, ?, ?, ?)`,
-      args: [publicUrl, rule.mime, '', owner.clinicId]
-    }));
+    await upsertFileRow(owner.clinicId, publicUrl, rule.mime);
 
     console.log(`[Cloudflare R2 Direct Upload Confirmed] File key: ${fileKey}`);
     return res.json({ success: true, publicUrl, key: fileKey, mode: 'r2-direct' });
@@ -3607,10 +3615,7 @@ app.post('/api/upload', async (req, res) => {
 
       const publicUrl = `/api/files?path=${encodeURIComponent(cleanFileName)}`;
 
-      await clinicMutation(ownerClinicId,()=>dbClient.execute({
-        sql: `INSERT OR REPLACE INTO files (path, mimeType, data, clinicId) VALUES (?, ?, ?, ?)`,
-        args: [cleanFileName, uploadedFile.mimetype || 'image/png', '', ownerClinicId]
-      }));
+      await upsertFileRow(ownerClinicId, cleanFileName, uploadedFile.mimetype || 'image/png');
 
       console.log(`[File Upload] Saved locally to server disk (${reason || 'local fallback'}). Public URL: ${publicUrl}`);
       return res.json({ path: publicUrl, publicUrl, success: true, mode: 'local' });
@@ -3634,10 +3639,7 @@ app.post('/api/upload', async (req, res) => {
       await client.send(command);
       const publicUrl = `${publicUrlBase}/${fileKeyName}`;
 
-      await clinicMutation(ownerClinicId,()=>dbClient.execute({
-        sql: `INSERT OR REPLACE INTO files (path, mimeType, data, clinicId) VALUES (?, ?, ?, ?)`,
-        args: [publicUrl, uploadedFile.mimetype || 'image/png', '', ownerClinicId]
-      }));
+      await upsertFileRow(ownerClinicId, publicUrl, uploadedFile.mimetype || 'image/png');
 
       console.log(`[File Upload R2 Success] File key: ${fileKeyName}, URL: ${publicUrl}`);
       return res.json({ path: publicUrl, publicUrl, key: fileKeyName, success: true, mode: 'r2' });

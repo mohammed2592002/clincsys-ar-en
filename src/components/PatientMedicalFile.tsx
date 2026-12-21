@@ -756,6 +756,9 @@ export default function PatientMedicalFile({ clinic, isStaff, preselectedPatient
 
       let imageUrl = xrayPreview;
       let isOfflinePending = false;
+      // Kept apart from isOfflinePending: the record waits in the sync queue either way, but a
+      // failed upload is a server/network error, not the clinic being offline.
+      let uploadError: string | null = null;
 
       const fileToUpload = xrayFile || dataUrlToBlob(xrayPreview);
       const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
@@ -767,8 +770,9 @@ export default function PatientMedicalFile({ clinic, isStaff, preselectedPatient
             imageUrl = r2PublicUrl;
             isOfflinePending = false;
           }
-        } catch (r2Err) {
-          console.warn('Direct R2 upload failed, queuing for offline background sync:', r2Err);
+        } catch (r2Err: any) {
+          console.warn('Direct R2 upload failed, queuing for background sync:', r2Err);
+          uploadError = r2Err?.message || String(r2Err);
           isOfflinePending = true;
         }
       } else {
@@ -829,7 +833,9 @@ export default function PatientMedicalFile({ clinic, isStaff, preselectedPatient
       setXrayCompressionStats(null);
       setXrayDiagnosis('');
 
-      if (isOfflinePending) {
+      if (uploadError) {
+        dialogs.alert(`تم حفظ صورة الأشعة على الجهاز، لكن رفعها للسيرفر فشل:\n${uploadError}\nسيُعاد الرفع تلقائياً كل ١٠ ثوانٍ.`, { severity: 'warning' });
+      } else if (isOfflinePending) {
         dialogs.alert('تم حفظ صورة الأشعة محلياً في وضع الأوفلاين بنجاح ⚡ وسيتم رفعها تلقائياً إلى Cloudflare R2 وحفظ الرابط فور توفر الإنترنت.', { severity: 'success' });
       } else {
         dialogs.alert('تم رفع صورة الأشعة وحفظها على السيرفر بنجاح!', { severity: 'success' });
@@ -3660,7 +3666,7 @@ export default function PatientMedicalFile({ clinic, isStaff, preselectedPatient
                                 
                                 {xray.isOfflinePending && (
                                   <span className="absolute top-2 right-2 bg-amber-500/90 text-white text-[10px] font-black px-2 py-0.5 rounded-md flex items-center gap-1 shadow-md backdrop-blur-xs z-10 animate-pulse">
-                                    {isEn ? '⚡ Syncing (Offline)' : '⚡ قيد المزامنة (أوفلاين)'}
+                                    {isEn ? '⏳ Syncing' : '⏳ قيد المزامنة'}
                                   </span>
                                 )}
 
