@@ -2807,6 +2807,8 @@ export default function InteractiveCalendar({
 
       {financialModalPatient && (
         <PatientFinancialsModal
+
+          clinic={clinic}
           isOpen={!!financialModalPatient}
           onClose={() => {
             setFinancialModalPatient(null);

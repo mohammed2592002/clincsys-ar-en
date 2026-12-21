@@ -11,10 +11,12 @@ import { formatTimeTo12Hour } from './InteractiveCalendar';
 import { useDialogs } from './DialogContext';
 import { PrintPreviewModal } from './PrintPreviewModal';
 import { resolveProcedureBreakdown } from '../utils';
+import { buildReceiptDocument } from '../utils/printDocuments';
 import { ToothBadge } from './ToothBadge';
 
 interface PatientFinancialsModalProps {
   isOpen: boolean;
+  clinic?: Clinic;
   embedded?: boolean;
   onOpenWindow?: () => void;
   onClose: () => void;
@@ -87,6 +89,7 @@ export const getAppointmentPayments = (app: any): any[] => {
 
 export default function PatientFinancialsModal({
   isOpen,
+  clinic,
   embedded = false,
   onOpenWindow,
   onClose,
@@ -110,6 +113,7 @@ export default function PatientFinancialsModal({
   const [error, setError] = useState<string | null>(null);
 
   const methodsList = React.useMemo(() => getClinicPaymentMethods(paymentMethods), [paymentMethods]);
+
 
   // Payment Recording State
   const [selectedAppId, setSelectedAppId] = useState<string>('');
@@ -226,6 +230,41 @@ export default function PatientFinancialsModal({
   const [printingApp, setPrintingApp] = useState<Appointment | null>(null);
 
   const [receiptLedger,setReceiptLedger]=useState<any[]>([]);
+
+  // The printed receipt carries the clinic's own identity (name, logo, phone) and
+  // the number of the last confirmed receipt for this session, so a patient can
+  // tell where it came from and a clinic can find it again.
+  const receiptPrintHtml = React.useMemo(() => {
+    if (!printingApp) return '';
+    const rows = receiptLedger
+      .filter((r: any) => r.appointmentId === printingApp.id)
+      .map((r: any) => ({
+        id: String(r.id),
+        receiptNumber: r.receiptNumber,
+        kind: r.kind,
+        amount: Number(r.amount) || 0,
+        at: r.createdAt ? new Date(r.createdAt).toLocaleString(isEn ? 'en-GB' : 'ar-EG', { timeZone: 'Africa/Cairo' }) : r.collectionDate,
+        actor: r.actorName || (isEn ? 'Legacy record' : 'سجل قديم'),
+        role: r.actorRole || '',
+      }));
+    const latest = rows.length ? rows[rows.length - 1] : undefined;
+    return buildReceiptDocument({
+      isEn,
+      clinic: clinic || { name: '' },
+      printedAt: new Date().toLocaleString(isEn ? 'en-GB' : 'ar-EG'),
+      receiptNumber: latest?.receiptNumber || latest?.id,
+      patientName,
+      patientPhone,
+      sessionDate: printingApp.date,
+      sessionTime: formatTimeTo12Hour(printingApp.time, isEn),
+      treatment: printingApp.treatmentType,
+      price: Number(printingApp.price) || 0,
+      paid: Number(printingApp.paidAmount !== undefined ? printingApp.paidAmount : printingApp.price) || 0,
+      remaining: Number(printingApp.remainingAmount !== undefined ? printingApp.remainingAmount : 0) || 0,
+      receipts: rows,
+      notes: printingApp.notes,
+    });
+  }, [printingApp, receiptLedger, clinic, isEn, patientName, patientPhone]);
   const fetchFinancialRecords = async () => {
     if (!clinicId || (!patientId && !patientName)) return;
     setLoading(true);
@@ -1179,62 +1218,15 @@ export default function PatientFinancialsModal({
             )}
           </AnimatePresence>
 
-          {/* Printable Invoice Modal */}
+          {/* Printable Receipt Modal */}
           <PrintPreviewModal
-            isOpen={!!printingApp}
+            paper="A5"
+            language={isEn ? 'en' : 'ar'}
+            isOpen={!!receiptPrintHtml}
             onClose={() => setPrintingApp(null)}
             title={isEn ? "Payment Receipt & Due Balance" : "إيصال تحصيل ومستحقات مالية"}
-          >
-            {printingApp && (
-              <div className="bg-white p-6 text-black" dir={isEn ? 'ltr' : 'rtl'}>
-                <div className="border-b-2 border-black pb-4 mb-6 flex justify-between items-center">
-                  <div>
-                    <h1 className="text-2xl font-black mb-1">{isEn ? 'Payment Receipt & Due Balance' : 'إيصال تحصيل ومستحقات مالية'}</h1>
-                    <p className="text-sm">{isEn ? 'Print Date:' : 'تاريخ الطباعة:'} {new Date().toLocaleDateString(isEn ? 'en-US' : 'ar-EG')}</p>
-                  </div>
-                  <div className="text-left font-bold">
-                    <p>{isEn ? 'Patient Name:' : 'اسم المريض:'} {patientName}</p>
-                    {patientPhone && <p>{isEn ? 'Phone:' : 'الهاتف:'} {patientPhone}</p>}
-                  </div>
-                </div>
-
-                <div className="space-y-4 text-sm font-bold">
-                  <div className="flex justify-between border-b pb-2">
-                    <span>{isEn ? 'Session Date & Time:' : 'تاريخ الموعد/الجلسة:'}</span>
-                    <span>{printingApp.date} • {printingApp.time}</span>
-                  </div>
-                  <div className="flex justify-between border-b pb-2">
-                    <span>{isEn ? 'Medical Procedure / Service:' : 'الإجراء الطبي أو الخدمة:'}</span>
-                    <span>{printingApp.treatmentType}</span>
-                  </div>
-                  <div className="flex justify-between border-b pb-2">
-                    <span>{isEn ? 'Total Cost:' : 'إجمالي التكلفة:'}</span>
-                    <span>{Number(printingApp.price).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</span>
-                  </div>
-                  <div className="flex justify-between border-b pb-2">
-                    <span>{isEn ? 'Collected Amount (Paid):' : 'المبلغ المدفوع / المحصل:'}</span>
-                    <span>{(printingApp.paidAmount !== undefined ? Number(printingApp.paidAmount) : Number(printingApp.price)).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</span>
-                  </div>
-                  <div className="flex justify-between border-b pb-2 text-red-600">
-                    <span>{isEn ? 'Remaining Balance (Due):' : 'المتبقي (الأقساط):'}</span>
-                    <span>{(printingApp.remainingAmount !== undefined ? Number(printingApp.remainingAmount) : 0).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</span>
-                  </div>
-                  <div className="space-y-2 border rounded-lg p-3"><p>{isEn?'Confirmed receipts (Cairo collection time)':'الإيصالات المؤكدة (وقت التحصيل بتوقيت القاهرة)'}</p>{receiptLedger.filter(r=>r.appointmentId===printingApp.id).map(r=><div key={r.id} className="border-t pt-2 text-xs space-y-1"><p className="break-all">{r.receiptNumber||r.id} • {r.kind==='refund'?(isEn?'Refund':'استرداد'):(isEn?'Payment':'تحصيل')} • {r.kind==='refund'?'-':''}{r.amount} {isEn?'EGP':'ج.م'}</p><p>{r.createdAt?new Date(r.createdAt).toLocaleString(isEn?'en-GB':'ar-EG',{timeZone:'Africa/Cairo'}):r.collectionDate} • {r.actorName|| (isEn?'Legacy record':'سجل قديم')} • {r.actorRole||''}</p></div>)}</div>
-                  {printingApp.notes && (
-                    <div className="mt-4 p-3 bg-gray-100 rounded">
-                      <p>{isEn ? 'Notes & Transaction Logs:' : 'ملاحظات وحركات التحصيل:'}</p>
-                      <p className="font-normal mt-1 whitespace-pre-line">{printingApp.notes}</p>
-                    </div>
-                  )}
-                </div>
-
-                <div className="mt-12 pt-4 border-t flex justify-between text-xs font-bold">
-                  <span>{isEn ? 'Reception / Staff Signature: .........................' : 'توقيع الموظف المختص / الاستقبال: .........................'}</span>
-                  <span>{isEn ? 'Clinic Stamp: .........................' : 'ختم العيادة: .........................'}</span>
-                </div>
-              </div>
-            )}
-          </PrintPreviewModal>
+            htmlContent={receiptPrintHtml}
+          />
         </motion.div>
       )}
     </AnimatePresence>

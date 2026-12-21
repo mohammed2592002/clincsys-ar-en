@@ -1,13 +1,47 @@
 import React, { useRef, useEffect } from 'react';
+import { CAIRO_FONT_CSS, PRINT_FONT_STACK } from '../utils/printFonts';
+
+export type PrintPaper = 'A4' | 'A5';
 
 interface PrintPreviewModalProps {
   isOpen: boolean;
   onClose: () => void;
   title: string;
+  /** Complete standalone document. Preferred: it carries its own styles and fonts. */
   htmlContent?: string;
   language?: 'ar' | 'en';
+  /** Paper size used when htmlContent does not declare its own @page rule. */
+  paper?: PrintPaper;
   children?: React.ReactNode;
 }
+
+/**
+ * Reads the stylesheets already loaded by the app so a JSX print body can be
+ * printed without reaching for the Tailwind CDN. Cross-origin sheets (web fonts)
+ * cannot be read and are skipped; printed documents embed their own fonts.
+ */
+const collectDocumentCss = (): string => {
+  const chunks: string[] = [];
+  const sheets = Array.from(document.styleSheets || []);
+  for (const sheet of sheets) {
+    let rules: CSSRuleList | null = null;
+    try {
+      rules = sheet.cssRules;
+    } catch {
+      rules = null; // cross-origin stylesheet
+    }
+    if (!rules) continue;
+    for (const rule of Array.from(rules)) {
+      const text = rule.cssText || '';
+      if (!text || text.startsWith('@import')) continue;
+      chunks.push(text);
+    }
+  }
+  return chunks.join('\n');
+};
+
+const pageRule = (paper: PrintPaper) =>
+  `@page { size: ${paper} portrait; margin: ${paper === 'A4' ? '10mm' : '7mm'}; }`;
 
 export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
   isOpen,
@@ -15,7 +49,8 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
   title,
   htmlContent,
   language = 'ar',
-  children
+  paper = 'A5' as PrintPaper,
+  children,
 }) => {
   const printIframeRef = useRef<HTMLIFrameElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -23,59 +58,44 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
 
   const getFullHtml = () => {
     if (htmlContent) {
-      // Ensure size A5 is injected into htmlContent if it doesn't already have one
-      if (!htmlContent.includes('@page') && !htmlContent.includes('size:')) {
-        return htmlContent.replace('</head>', `
-          <style>
-            @media print {
-              @page { size: A5 portrait; margin: 8mm; }
-            }
-          </style>
-          </head>
-        `);
-      }
-      return htmlContent;
+      // Only inject a page size when the document does not declare one itself.
+      // (The old guard also matched "background-size:", so the rule was never injected.)
+      if (htmlContent.includes('@page')) return htmlContent;
+      const style = `<style>${pageRule(paper)}</style>`;
+      return htmlContent.includes('</head>')
+        ? htmlContent.replace('</head>', `${style}</head>`)
+        : `${style}${htmlContent}`;
     }
+
     const inner = contentRef.current?.innerHTML || '';
-    return `
-      <!DOCTYPE html>
-      <html lang="${language}" dir="${language === 'en' ? 'ltr' : 'rtl'}">
+    const appCss = collectDocumentCss();
+    const dir = language === 'en' ? 'ltr' : 'rtl';
+    return `<!DOCTYPE html>
+      <html lang="${language}" dir="${dir}">
       <head>
         <meta charset="UTF-8">
         <title>${title}</title>
-        <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;900&display=swap" rel="stylesheet">
-        <script src="https://cdn.tailwindcss.com"></script>
+        <style>${CAIRO_FONT_CSS}</style>
+        <style>${appCss}</style>
         <style>
+          ${pageRule(paper)}
+          html { font-size: 16px !important; }
+          html, body { margin: 0; padding: 0; background: #ffffff; }
           body {
-            font-family: 'Cairo', sans-serif;
-            background-color: #ffffff;
+            font-family: ${PRINT_FONT_STACK};
+            direction: ${dir};
             color: #0f172a;
-            margin: 20px;
-            direction: ${language === 'en' ? 'ltr' : 'rtl'};
+            -webkit-print-color-adjust: exact;
+            print-color-adjust: exact;
           }
-          @media print {
-            @page {
-              size: A5 portrait;
-              margin: 8mm;
-            }
-            body {
-              margin: 0;
-              padding: 0;
-              background-color: #ffffff;
-              -webkit-print-color-adjust: exact;
-              print-color-adjust: exact;
-            }
-            .no-print { display: none !important; }
-          }
+          tr, td, th { break-inside: avoid; page-break-inside: avoid; }
+          thead { display: table-header-group; }
         </style>
       </head>
-      <body>
-        <div class="p-4">
-          ${inner}
-        </div>
+      <body dir="${dir}">
+        <div class="p-4">${inner}</div>
       </body>
-      </html>
-    `;
+      </html>`;
   };
 
   // Open the browser's native print dialog directly (no preview overlay).
@@ -87,51 +107,60 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
     if (hasPrintedRef.current) return;
     hasPrintedRef.current = true;
 
-    // Small delay so offscreen children (if any) are rendered before capture.
+    // One frame so offscreen children (if any) are rendered before capture.
     const prepareTimer = setTimeout(() => {
       const printFrame = printIframeRef.current;
       const fullHtml = getFullHtml();
-
-      const finish = () => {
-        onClose();
-      };
+      const finish = () => onClose();
 
       try {
-        if (printFrame && printFrame.contentWindow) {
-          const idoc = printFrame.contentDocument || printFrame.contentWindow.document;
-          idoc.open();
-          idoc.write(fullHtml);
-          idoc.close();
-
-          // Wait for fonts/Tailwind to parse before invoking the native dialog.
-          setTimeout(() => {
-            const win = printFrame.contentWindow;
-            if (!win) {
-              window.print();
-              finish();
-              return;
-            }
-            win.onafterprint = finish;
-            try {
-              win.focus();
-              win.print();
-            } catch (innerErr) {
-              console.warn('Iframe print failed, trying direct window.print', innerErr);
-              window.print();
-            }
-            // Fallback close in case onafterprint never fires (some browsers).
-            setTimeout(finish, 1000);
-          }, 500);
-        } else {
-          window.print();
+        if (!printFrame || !printFrame.contentWindow) {
           finish();
+          return;
         }
+        const win = printFrame.contentWindow;
+        const idoc = printFrame.contentDocument || win.document;
+        idoc.open();
+        idoc.write(fullHtml);
+        idoc.close();
+
+        // Everything the document needs is inlined, so there is nothing to wait
+        // for except the embedded font being ready. No fixed delay, no network.
+        const fontsReady: Promise<unknown> =
+          (idoc as Document & { fonts?: FontFaceSet }).fonts &&
+          (idoc as Document & { fonts: FontFaceSet }).fonts.ready
+            ? (idoc as Document & { fonts: FontFaceSet }).fonts.ready
+            : Promise.resolve();
+
+        let printed = false;
+        const runPrint = () => {
+          if (printed) return;
+          printed = true;
+          win.onafterprint = finish;
+          try {
+            win.focus();
+            win.print();
+          } catch (err) {
+            // Never fall back to window.print() here: that would print the whole
+            // app (sidebar, buttons) instead of the document.
+            console.warn('[PrintPreviewModal] print frame could not be printed', err);
+          }
+          // Fallback close in case onafterprint never fires (some browsers).
+          setTimeout(finish, 1200);
+        };
+
+        Promise.race([fontsReady, new Promise((resolve) => setTimeout(resolve, 1500))]).then(() => {
+          if (typeof win.requestAnimationFrame === 'function') {
+            win.requestAnimationFrame(() => setTimeout(runPrint, 0));
+          } else {
+            setTimeout(runPrint, 0);
+          }
+        });
       } catch (err) {
-        console.warn('Writing to print iframe failed, trying direct window.print', err);
-        window.print();
+        console.warn('[PrintPreviewModal] could not build the print document', err);
         finish();
       }
-    }, 50);
+    }, 0);
 
     return () => clearTimeout(prepareTimer);
   }, [isOpen]);

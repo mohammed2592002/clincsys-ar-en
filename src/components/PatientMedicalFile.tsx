@@ -1546,7 +1546,8 @@ export default function PatientMedicalFile({ clinic, isStaff, preselectedPatient
       notes: presc.notes,
       prescriptionStyle: pStyle,
       prescriptionLayout: pLayout,
-      customPrescriptionPadConfig: effectivePadConfig
+      customPrescriptionPadConfig: effectivePadConfig,
+      isEn
     });
 
     setPreviewPrescriptionHtml(prescriptionHTML);
@@ -3875,7 +3876,7 @@ export default function PatientMedicalFile({ clinic, isStaff, preselectedPatient
                   </div>
                 </div>
               )}
-        {rightColTab === 'financials' && !isFinancialsModalOpen && <PatientFinancialsModal isOpen embedded onOpenWindow={() => setIsFinancialsModalOpen(true)} onClose={() => setRightColTab(null)} clinicId={clinic.id} patientId={selectedPatientId} patientName={activePatient.name} patientPhone={activePatient.phone} paymentMethods={clinic.paymentMethods} activeShiftDate={activeShift?.date} activeShiftId={activeShift?.id} activeShift={activeShift} />}
+        {rightColTab === 'financials' && !isFinancialsModalOpen && <PatientFinancialsModal clinic={clinic} isOpen embedded onOpenWindow={() => setIsFinancialsModalOpen(true)} onClose={() => setRightColTab(null)} clinicId={clinic.id} patientId={selectedPatientId} patientName={activePatient.name} patientPhone={activePatient.phone} paymentMethods={clinic.paymentMethods} activeShiftDate={activeShift?.date} activeShiftId={activeShift?.id} activeShift={activeShift} />}
 
       </>}
 
@@ -3934,6 +3935,7 @@ export default function PatientMedicalFile({ clinic, isStaff, preselectedPatient
         isOpen={!!previewInvoiceHtml}
         onClose={() => setPreviewInvoiceHtml(null)}
         title={isEn ? 'Medical Invoice' : 'فاتورة علاجية'}
+        paper="A5"
         htmlContent={previewInvoiceHtml || ''}
       />
 
@@ -3942,12 +3944,15 @@ export default function PatientMedicalFile({ clinic, isStaff, preselectedPatient
         isOpen={!!previewPrescriptionHtml}
         onClose={() => setPreviewPrescriptionHtml(null)}
         title={isEn ? 'Medical Prescription' : 'روشتة طبية'}
+        paper="A4"
         htmlContent={previewPrescriptionHtml || ''}
       />
 
       {/* Patient Financials & Installments Modal */}
       {isFinancialsModalOpen && activePatient && (
         <PatientFinancialsModal
+
+          clinic={clinic}
           isOpen={isFinancialsModalOpen}
           onClose={() => {
             setIsFinancialsModalOpen(false);

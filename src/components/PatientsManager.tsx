@@ -1613,6 +1613,8 @@ export default function PatientsManager({ clinic, isStaff, onOpenMedicalFile, on
       {/* Financials Modal */}
       {financialModalPatient && (
         <PatientFinancialsModal
+
+          clinic={clinic}
           isOpen={!!financialModalPatient}
           onClose={() => setFinancialModalPatient(null)}
           clinicId={clinic.id}

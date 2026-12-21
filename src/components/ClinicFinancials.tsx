@@ -40,6 +40,7 @@ import { formatTimeTo12Hour } from './InteractiveCalendar';
 import { useDialogs } from './DialogContext';
 import { PrintPreviewModal } from './PrintPreviewModal';
 import { resolveProcedureBreakdown, cleanNotes, getToothInfo } from '../utils';
+import { buildInvoiceDocument, buildShiftReportDocument } from '../utils/printDocuments';
 
 interface ClinicFinancialsProps {
   clinic: Clinic;
@@ -575,8 +576,19 @@ export default function ClinicFinancials({
   } | null>(null);
 
   const [invoiceReceipts,setInvoiceReceipts]=useState<any[]>([]);
+  // The printed invoice lists the session's confirmed receipts, so they are loaded
+  // and applied *before* the print opens - never printed from a half-filled state.
+  const loadInvoiceReceipts = async (app: Appointment) => {
+    try {
+      const result = await financeCommand(clinic.id, {action:'view',scope:'patient',patientId:app.patientId,patientPhone:app.patientPhone,patientName:app.patientName});
+      setInvoiceReceipts(result.receipts || []);
+    } catch (e: any) {
+      setError(e.message);
+      setInvoiceReceipts([]);
+    }
+  };
   const [financialReceipts,setFinancialReceipts] = useState<any[]>([]);
-  useEffect(()=>{let live=true;if(printInvoiceData)financeCommand(clinic.id,{action:'view',scope:'patient',patientId:printInvoiceData.patientId,patientPhone:printInvoiceData.patientPhone,patientName:printInvoiceData.patientName}).then(result=>{if(live)setInvoiceReceipts(result.receipts||[]);}).catch(e=>setError(e.message));return()=>{live=false;};},[printInvoiceData?.id]);
+
 
   const financialView=React.useMemo(()=>{
     if(activeTab==='revenues'){
@@ -1015,6 +1027,7 @@ export default function ClinicFinancials({
         const snap = await getDoc(doc(getAppointmentsRef(clinic.id), app.id), true);
         const full: any = snap && snap.exists && snap.exists() ? snap.data() : null;
         if (!full || !full.id) throw new Error(isEn ? 'Could not load the appointment record' : 'تعذر تحميل سجل الموعد');
+        await loadInvoiceReceipts(full);
         setPrintInvoiceData(full);
       } catch (e: any) {
         setError(e.message);
@@ -1022,6 +1035,12 @@ export default function ClinicFinancials({
         setLoading(false);
       }
       return;
+    }
+    setLoading(true);
+    try {
+      await loadInvoiceReceipts(app);
+    } finally {
+      setLoading(false);
     }
     setPrintInvoiceData(app);
   };
@@ -1209,378 +1228,144 @@ export default function ClinicFinancials({
     });
   };
 
+  // Printed documents are built as complete HTML with their own styles and fonts,
+  // so printing never waits on the network and the numbers on paper are the numbers
+  // on screen at the moment the button was pressed.
+  const invoicePrintHtml = React.useMemo(() => {
+    if (!printInvoiceData) return '';
+    const procedures = resolveProcedureBreakdown(printInvoiceData).map((proc) => {
+      const toothText = proc.tooth ? getToothInfo(proc.tooth).fullText : '';
+      const nameAlreadyHasTooth = toothText ? proc.name.includes(toothText) : false;
+      return {
+        name: proc.name,
+        toothLabel: toothText && !nameAlreadyHasTooth ? `(${toothText})` : undefined,
+        price: Number(proc.price) || 0,
+      };
+    });
+    const receipts = invoiceReceipts
+      .filter((r: any) => r.appointmentId === printInvoiceData.id)
+      .map((r: any) => ({
+        id: String(r.id),
+        receiptNumber: r.receiptNumber,
+        kind: r.kind,
+        amount: Number(r.amount) || 0,
+        at: r.createdAt ? new Date(r.createdAt).toLocaleString(isEn ? 'en-GB' : 'ar-EG', { timeZone: 'Africa/Cairo' }) : r.collectionDate,
+        actor: r.actorName || (isEn ? 'Legacy record' : 'سجل قديم'),
+        role: r.actorRole || '',
+      }));
+    return buildInvoiceDocument({
+      isEn,
+      clinic,
+      printedAt: new Date().toLocaleString(isEn ? 'en-GB' : 'ar-EG'),
+      patientName: printInvoiceData.patientName,
+      patientPhone: printInvoiceData.patientPhone,
+      date: printInvoiceData.date,
+      time: formatTimeTo12Hour(printInvoiceData.time, isEn),
+      completed: printInvoiceData.status === 'completed',
+      procedures,
+      price: Number(printInvoiceData.price) || 0,
+      paid: Number(printInvoiceData.paidAmount !== undefined ? printInvoiceData.paidAmount : printInvoiceData.price) || 0,
+      remaining: Number(printInvoiceData.remainingAmount !== undefined ? printInvoiceData.remainingAmount : 0) || 0,
+      receipts,
+      notes: printInvoiceData.notes,
+    });
+  }, [printInvoiceData, invoiceReceipts, isEn, clinic]);
+
+  const shiftPrintHtml = React.useMemo(() => {
+    if (!printShiftData) return '';
+    const d: any = printShiftData;
+    const methodNames: string[] = d.activeMethodsList || activeMethodsList || [];
+    const methods = methodNames.map((method) => {
+      const revenue = d.revenuesMap
+        ? paymentMethodMapAmount(d.revenuesMap, method)
+        : method === 'كاش' ? (d.cashRevenue || 0)
+        : method === 'فيزا' ? (d.cardRevenue || 0)
+        : method === 'إنستاباي' ? (d.instapayRevenue || 0)
+        : method === 'محفظة' ? (d.walletRevenue || 0) : 0;
+      const expense = d.expensesMap
+        ? paymentMethodMapAmount(d.expensesMap, method)
+        : method === 'كاش' ? (d.cashExpenses || 0) : 0;
+      const label = isEn
+        ? method === 'كاش' ? 'Cash'
+        : method === 'فيزا' ? 'Visa / Card'
+        : method === 'إنستاباي' ? 'InstaPay'
+        : method === 'محفظة' ? 'E-Wallet' : method
+        : method;
+      return { method, label, revenue: Number(revenue) || 0, expense: Number(expense) || 0, net: (Number(revenue) || 0) - (Number(expense) || 0), isCash: method === 'كاش' };
+    });
+    const sourceRows: any[] = d.paymentRecords && d.paymentRecords.length > 0 ? d.paymentRecords : (d.appointments || []);
+    const bookings = sourceRows.map((item: any, idx: number) => {
+      const isPaymentRecord = !!item.app;
+      const app = isPaymentRecord ? item.app : item;
+      const paid = isPaymentRecord ? item.amount : (app.paidAmount !== undefined ? app.paidAmount : app.price);
+      const remaining = app.remainingAmount !== undefined ? app.remainingAmount : 0;
+      const method = isPaymentRecord ? item.paymentMethod : app.paymentMethod;
+      const timeVal = isPaymentRecord ? item.time : app.time;
+      return {
+        id: item.id || String(idx),
+        time: formatTimeTo12Hour(timeVal, isEn),
+        patientName: app.patientName || (isEn ? 'Unknown patient' : 'مريض غير معروف'),
+        treatment: `${app.treatmentType || (isEn ? 'Dental treatment' : 'علاج أسنان')}${item.notes ? ` (${item.notes})` : ''}`,
+        method: paymentMethodLabel(formatPaymentMethod(method), isEn),
+        price: Number(app.price) || 0,
+        paid: Number(paid) || 0,
+        remaining: Number(remaining) || 0,
+        unpaid: (Number(paid) || 0) === 0,
+      };
+    });
+    const totalRevenue = Number(d.totalRevenue || d.expected || 0);
+    const expensesTotal = Number(d.expensesTotal || 0);
+    return buildShiftReportDocument({
+      isEn,
+      clinic,
+      businessDate: d.date,
+      closedAt: d.closedAt ? new Date(d.closedAt).toLocaleString(isEn ? 'en-GB' : 'ar-EG', { hour: '2-digit', minute: '2-digit', hour12: true }) : undefined,
+      isClosed: !!d.closedAt,
+      cashier: d.cashierName || d.closedBy || (isEn ? 'Clinic staff' : 'طاقم العيادة'),
+      startCash: Number(d.startCash) || 0,
+      totalRevenue,
+      expensesTotal,
+      remainingRevenue: Number(d.remainingRevenue) || 0,
+      netRevenue: totalRevenue - expensesTotal,
+      methods,
+      expectedCash: Number(d.expectedCash) || 0,
+      actualCash: Number(d.actual) || 0,
+      discrepancy: Number(d.discrepancy) || 0,
+      expenses: (d.expensesList || []).map((e: any, idx: number) => ({
+        id: e.id || String(idx),
+        title: e.title,
+        category: e.category,
+        method: paymentMethodLabel(e.paymentMethod, isEn),
+        amount: Number(e.amount) || 0,
+      })),
+      bookings,
+      notes: d.notes,
+      printedAt: new Date().toLocaleString(isEn ? 'en-GB' : 'ar-EG'),
+    });
+  }, [printShiftData, activeMethodsList, isEn, clinic]);
+
   return (
     <div className="space-y-6 font-sans">
       
       {/* Printable Invoice Modal */}
       <PrintPreviewModal
         language={isEn ? 'en' : 'ar'}
-        isOpen={!!printInvoiceData}
+        paper="A5"
+        isOpen={!!invoicePrintHtml}
         onClose={() => setPrintInvoiceData(null)}
         title={isEn ? 'Treatment & Financial Invoice' : 'فاتورة علاج ومتابعة مالية'}
-      >
-        {printInvoiceData && (
-          <div className="bg-white text-slate-900 leading-relaxed text-start" dir={isEn ? 'ltr' : 'rtl'}>
-            <div className="flex justify-between items-start border-b-2 border-slate-900 pb-6 mb-8">
-              <div>
-                <h1 className="text-2xl font-black text-slate-900">{(isEn ? clinic.nameEn : clinic.nameAr) || clinic.name}</h1>
-                <p className="text-sm text-slate-600 mt-1">{(isEn ? clinic.doctorSpecialtyEn : clinic.doctorSpecialtyAr) || (isEn ? 'Dentistry, orthodontics and implants' : 'طب وجراحة الأسنان وعلاجات التقويم والزراعة')}</p>
-                <p className="text-xs text-slate-500 mt-0.5">{isEn ? 'Doctor:' : 'الدكتور:'} {(isEn ? clinic.doctorNameEn || clinic.doctorName : clinic.doctorName) || (isEn ? 'Specialist' : 'طبيب متخصص')}</p>
-                {clinic.doctorPhone && <p className="text-xs text-slate-500">{isEn ? 'Phone:' : 'هاتف:'} {clinic.doctorPhone}{clinic.additionalPhones && clinic.additionalPhones.length > 0 ? ` - ${clinic.additionalPhones.filter(Boolean).join(' - ')}` : ''}</p>}
-                {clinic.address && <p className="text-xs text-slate-500">{isEn ? 'Address:' : 'العنوان:'} {clinic.address}</p>}
-              </div>
-              {clinic.logoUrl && clinic.logoUrl.trim() !== '' ? (
-                <img src={clinic.logoUrl} alt="Logo" className="w-32 h-24 object-contain object-left shrink-0" />
-              ) : (
-                <div className="w-16 h-16 bg-slate-100 rounded-xl flex items-center justify-center border-2 border-slate-300 font-bold text-slate-400">CMS</div>
-              )}
-            </div>
-
-            <div className="text-center my-6">
-              <h2 className="text-xl font-black tracking-wide border-y border-slate-300 py-2.5">{isEn ? 'Treatment & Financial Invoice' : 'فاتورة علاج ومتابعة مالية'}</h2>
-              <p className="text-xs text-slate-400 mt-1">{isEn ? 'Invoice printed:' : 'تاريخ طباعة الفاتورة:'} {new Date().toLocaleString(isEn ? 'en-GB' : 'ar-EG')}</p>
-            </div>
-
-            <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 grid grid-cols-2 gap-y-3 gap-x-6 text-sm mb-6">
-              <div>
-                <span className="font-bold text-slate-600">{isEn ? 'Patient name:' : 'اسم المريض:'}</span>{' '}
-                <span className="font-black text-slate-800">{printInvoiceData.patientName}</span>
-              </div>
-              <div>
-                <span className="font-bold text-slate-600">{isEn ? 'Phone number:' : 'رقم الهاتف:'}</span>{' '}
-                <span className="font-mono text-slate-800">{printInvoiceData.patientPhone || (isEn ? 'Not recorded' : 'غير مسجل')}</span>
-              </div>
-              <div>
-                <span className="font-bold text-slate-600">{isEn ? 'Appointment date:' : 'تاريخ الموعد:'}</span>{' '}
-                <span className="font-mono text-slate-800">{printInvoiceData.date}</span>
-              </div>
-              <div>
-                <span className="font-bold text-slate-600">{isEn ? 'Appointment time:' : 'توقيت الجلسة:'}</span>{' '}
-                <span className="font-mono text-slate-800">{(isEn ? formatTimeTo12Hour(printInvoiceData.time).replace(/ص$/, 'AM').replace(/م$/, 'PM') : formatTimeTo12Hour(printInvoiceData.time))}</span>
-              </div>
-            </div>
-
-            <div className="mb-6">
-              <table className="w-full border-collapse border border-slate-300 text-sm">
-                <thead>
-                  <tr className="bg-slate-100 text-slate-800">
-                    <th className="border border-slate-300 p-3 text-start">{isEn ? 'Procedure / Treatment' : 'نوع الإجراء / العلاج الطبي'}</th>
-                    <th className="border border-slate-300 p-3 text-center">{isEn ? 'Status' : 'الحالة'}</th>
-                    <th className="border border-slate-300 p-3 text-end">{isEn ? 'Total cost (EGP)' : 'التكلفة الكلية (ج.م)'}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {resolveProcedureBreakdown(printInvoiceData).map((proc, pIdx) => (
-                    <tr key={pIdx}>
-                      <td className="border border-slate-300 p-3 font-bold">
-                        {proc.name} {proc.tooth ? `(${getToothInfo(proc.tooth).fullText})` : ''}
-                      </td>
-                      <td className="border border-slate-300 p-3 text-center">
-                        {printInvoiceData.status === 'completed' ? (isEn ? 'Completed' : 'تم تقديم الخدمة') : (isEn ? 'Scheduled' : 'موعد مجدول')}
-                      </td>
-                      <td className="border border-slate-300 p-3 text-end font-mono font-bold">{proc.price.toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="w-80 ms-auto space-y-2 border-t border-slate-300 pt-4 text-sm">
-              <div className="flex justify-between">
-                <span className="text-slate-600 font-bold">{isEn ? 'Total treatment cost:' : 'إجمالي تكلفة العلاج:'}</span>
-                <span className="font-bold font-mono text-slate-800">{printInvoiceData.price.toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</span>
-              </div>
-              <div className="flex justify-between text-emerald-700 bg-emerald-50/50 p-1 px-2 rounded font-bold">
-                <span>{isEn ? 'Paid to date:' : 'إجمالي المسدد حتى الآن:'}</span>
-                <span className="font-black font-mono">{(printInvoiceData.paidAmount !== undefined ? printInvoiceData.paidAmount : printInvoiceData.price).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</span>
-              </div>
-              <div className="flex justify-between text-amber-700 bg-amber-50/50 p-1 px-2 rounded font-bold border-t border-dashed border-amber-200">
-                <span>{isEn ? 'Remaining balance:' : 'المتبقي في الجلسات القادمة:'}</span>
-                <span className="font-black font-mono">{(printInvoiceData.remainingAmount !== undefined ? printInvoiceData.remainingAmount : 0).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</span>
-              </div>
-            </div>
-
-            <div className="border rounded-xl p-3 space-y-2 text-xs"><p className="font-bold">{isEn ? 'Confirmed receipts (Cairo collection time)' : 'الإيصالات المؤكدة (وقت التحصيل بتوقيت القاهرة)'}</p>{invoiceReceipts.filter(r=>r.appointmentId===printInvoiceData.id).map(r=><div key={r.id} className="border-t pt-2"><p className="break-all">{r.receiptNumber||r.id} • {r.kind==='refund'?(isEn?'Refund':'استرداد'):(isEn?'Collection':'تحصيل')} • {r.kind==='refund'?'-':''}{r.amount} {isEn ? 'EGP' : 'ج.م'}</p><p>{r.createdAt?new Date(r.createdAt).toLocaleString(isEn ? 'en-GB' : 'ar-EG',{timeZone:'Africa/Cairo'}):r.collectionDate} • {r.actorName||(isEn?'Legacy record':'سجل قديم')} • {r.actorRole||''}</p></div>)}</div>
-            {printInvoiceData.notes && (
-              <div className="mt-8 p-4 bg-slate-50 border border-slate-200 rounded-xl text-xs">
-                <span className="font-bold text-slate-700 block mb-1">{isEn ? 'Notes and payment history:' : 'ملاحظات وسجل الدفعات:'}</span>
-                <p className="whitespace-pre-line text-slate-600 leading-relaxed">{printInvoiceData.notes}</p>
-              </div>
-            )}
-
-            <div className="mt-16 text-center border-t border-slate-200 pt-6 flex justify-between items-center text-xs text-slate-400">
-              <span>{isEn ? 'Accounts / Reception signature: .........................' : 'توقيع الحسابات / السكرتارية: .........................'}</span>
-              <span>{isEn ? 'Clinic doctor signature: .........................' : 'توقيع طبيب العيادة الشريك: .........................'}</span>
-              <span>{isEn ? 'Clinic Management System' : 'نظام إدارة العيادات السحابي الموحد'}</span>
-            </div>
-          </div>
-        )}
-      </PrintPreviewModal>
+        htmlContent={invoicePrintHtml}
+      />
 
       {/* Printable Shift Closure Report Modal */}
       <PrintPreviewModal
         language={isEn ? 'en' : 'ar'}
-        isOpen={!!printShiftData}
+        paper="A4"
+        isOpen={!!shiftPrintHtml}
         onClose={() => setPrintShiftData(null)}
         title={isEn ? 'Full Shift Closing Report' : 'تقرير إغلاق الوردية الشامل (الشيفت واليومية المالية)'}
-      >
-        {printShiftData && (
-          <div className="bg-white text-slate-900 leading-normal text-start text-xs p-1 font-sans" dir={isEn ? 'ltr' : 'rtl'}>
-            
-            {/* 1. Header Section */}
-            <div className="flex justify-between items-start border-b-2 border-slate-900 pb-2 mb-2.5">
-              <div className="space-y-0.5">
-                <h1 className="text-lg font-black text-slate-900">{(isEn ? clinic.nameEn : clinic.nameAr) || clinic.name}</h1>
-                <p className="text-[10px] text-slate-600 font-bold">
-                  {isEn ? 'Dr.' : 'د.'} {(isEn ? clinic.doctorNameEn || clinic.doctorName : clinic.doctorName) || (isEn ? 'Specialist' : 'طبيب متخصص')} {(isEn ? clinic.doctorSpecialtyEn : clinic.doctorSpecialtyAr) ? `• ${isEn ? clinic.doctorSpecialtyEn : clinic.doctorSpecialtyAr}` : ''}
-                </p>
-                {clinic.doctorPhone && (
-                  <p className="text-[9px] text-slate-500 font-mono">
-                    {isEn ? 'Phone:' : 'هاتف:'} {clinic.doctorPhone}{clinic.additionalPhones && clinic.additionalPhones.length > 0 ? ` - ${clinic.additionalPhones.filter(Boolean).join(' - ')}` : ''}
-                  </p>
-                )}
-                {clinic.address && <p className="text-[9px] text-slate-500">{isEn ? 'Address:' : 'العنوان:'} {clinic.address}</p>}
-              </div>
-
-              <div className="text-end space-y-0.5">
-                <div className="inline-block bg-slate-900 text-white font-black text-[11px] px-2.5 py-0.5 rounded">
-                  {isEn ? 'Shift Closing & Reconciliation Report' : 'تقرير إغلاق ومطابقة الوردية'}
-                </div>
-                <p className="text-[10px] text-slate-700 font-bold block mt-1">{isEn ? 'Business date:' : 'تاريخ اليومية:'} <span className="font-mono text-xs">{printShiftData.date}</span></p>
-                <p className="text-[9px] text-slate-500 block">{isEn ? 'Closed at:' : 'توقيت الإغلاق:'} {printShiftData.closedAt ? new Date(printShiftData.closedAt).toLocaleString(isEn ? 'en-GB' : 'ar-EG', { hour: '2-digit', minute: '2-digit', hour12: true }) : new Date().toLocaleTimeString(isEn ? 'en-GB' : 'ar-EG', { hour: '2-digit', minute: '2-digit', hour12: true })}</p>
-                <p className="text-[9px] text-slate-600 font-bold block">{isEn ? 'Cashier / Operator:' : 'الكاشير / المسؤول:'} {printShiftData.cashierName || printShiftData.closedBy || (isEn ? 'Clinic staff' : 'طاقم العيادة')}</p>
-              </div>
-            </div>
-
-            {/* 2. Key Financial Indicators Grid */}
-            <div className="mb-2.5 bg-slate-50 border border-slate-300 rounded-lg p-2 space-y-1">
-              <span className="text-[10px] font-extrabold text-slate-900 block border-b border-slate-200 pb-0.5">
-                📊 {isEn ? 'Shift Financial Performance & Profitability Summary' : 'ملخص الأداء المالي والربحية للوردية'}
-              </span>
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 text-center pt-0.5">
-                <div className="bg-white p-1.5 rounded border border-slate-200">
-                  <span className="text-[9px] text-slate-500 block font-bold">{isEn ? 'Opening Float (Start Cash)' : 'عهدة الافتتاح (كاش بداية)'}</span>
-                  <span className="text-xs font-black text-slate-800 font-mono">{(printShiftData.startCash || 0).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</span>
-                </div>
-                <div className="bg-white p-1.5 rounded border border-slate-200">
-                  <span className="text-[9px] text-slate-500 block font-bold">{isEn ? 'Total Receipts (Income)' : 'إجمالي المقبوضات (الوارد)'}</span>
-                  <span className="text-xs font-black text-emerald-700 font-mono">{(printShiftData.totalRevenue || printShiftData.expected || 0).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</span>
-                </div>
-                <div className="bg-white p-1.5 rounded border border-slate-200">
-                  <span className="text-[9px] text-slate-500 block font-bold">{isEn ? 'Total Deducted Expenses' : 'إجمالي المصاريف المخصومة'}</span>
-                  <span className="text-xs font-black text-rose-700 font-mono">-{((printShiftData.expensesTotal) || 0).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</span>
-                </div>
-                <div className="bg-amber-50 p-1.5 rounded border border-amber-200">
-                  <span className="text-[9px] text-amber-900 block font-bold">{isEn ? 'Installments & Outstanding' : 'الأقساط والمتبقي بالذمة'}</span>
-                  <span className="text-xs font-black text-amber-700 font-mono">{(printShiftData.remainingRevenue || 0).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</span>
-                </div>
-                <div className="bg-white p-1.5 rounded border border-slate-200">
-                  <span className="text-[9px] text-slate-500 block font-bold">{isEn ? 'Net Collected Revenue' : 'صافي الإيراد المحصل'}</span>
-                  <span className="text-xs font-black text-indigo-700 font-mono">
-                    {((printShiftData.totalRevenue || printShiftData.expected || 0) - (printShiftData.expensesTotal || 0)).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* 3. Detailed Payment Methods Matrix Table */}
-            <div className="mb-2.5 border border-slate-300 rounded-lg p-2">
-              <span className="text-[10px] font-extrabold text-slate-900 block mb-1">
-                💳 {isEn ? 'Receipts, Expenses & Net Analysis by Payment Method' : 'تحليل المقبوضات والمصاريف والصافي حسب طريقة الدفع'}
-              </span>
-              <table className="w-full border-collapse border border-slate-300 text-[10px] text-center">
-                <thead>
-                  <tr className="bg-slate-100 text-slate-800 font-bold">
-                    <th className="border border-slate-300 p-1 text-start">{isEn ? 'Payment Method' : 'طريقة الدفع'}</th>
-                    <th className="border border-slate-300 p-1">{isEn ? 'Total In (Collected)' : 'إجمالي الوارد (المقبوض)'}</th>
-                    <th className="border border-slate-300 p-1">{isEn ? 'Total Expenses (Deducted)' : 'إجمالي المصاريف (المخصومة)'}</th>
-                    <th className="border border-slate-300 p-1">{isEn ? 'Net Collected' : 'الصافي المحصل'}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(printShiftData.activeMethodsList || activeMethodsList).map((method, idx) => {
-                    const rev = printShiftData.revenuesMap ? paymentMethodMapAmount(printShiftData.revenuesMap,method) : (
-                      method === 'كاش' ? (printShiftData.cashRevenue || printShiftData.cashAmount || 0) :
-                      method === 'فيزا' ? (printShiftData.cardRevenue || printShiftData.cardAmount || 0) :
-                      method === 'إنستاباي' ? (printShiftData.instapayRevenue || printShiftData.instapayAmount || 0) :
-                      method === 'محفظة' ? (printShiftData.walletRevenue || printShiftData.walletAmount || 0) : 0
-                    );
-                    const exp = printShiftData.expensesMap ? paymentMethodMapAmount(printShiftData.expensesMap,method) : (
-                      method === 'كاش' ? (printShiftData.cashExpenses || 0) : 0
-                    );
-                    const net = rev - exp;
-                    const displayMethod = isEn ? (
-                      method === 'كاش' ? 'Cash' :
-                      method === 'فيزا' ? 'Visa / Card' :
-                      method === 'إنستاباي' ? 'InstaPay' :
-                      method === 'محفظة' ? 'E-Wallet' : method
-                    ) : method;
-                    return (
-                      <tr key={idx} data-testid="print-method-row" data-payment-method={method} data-revenue={rev} data-expense={exp} className={method === 'كاش' ? 'bg-amber-50/40 font-bold' : ''}>
-                        <td className="border border-slate-300 p-1 text-start font-bold text-slate-800">
-                          {displayMethod} {method === 'كاش' ? '💵' : method === 'فيزا' ? '💳' : method === 'إنستاباي' ? '⚡' : '📱'}
-                        </td>
-                        <td className="border border-slate-300 p-1 font-mono text-emerald-700 font-bold">{rev.toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</td>
-                        <td className="border border-slate-300 p-1 font-mono text-rose-600">{exp > 0 ? `-${exp.toLocaleString()} ${isEn ? 'EGP' : 'ج.م'}` : `0 ${isEn ? 'EGP' : 'ج.م'}`}</td>
-                        <td className="border border-slate-300 p-1 font-mono font-black text-indigo-800">{net.toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-                <tfoot>
-                  <tr className="bg-slate-200/80 font-black text-slate-900 border-t border-slate-400">
-                    <td className="border border-slate-300 p-1 text-start">{isEn ? 'Overall Shift Total' : 'الإجمالي الكلي للوردية'}</td>
-                    <td className="border border-slate-300 p-1 font-mono text-emerald-800">{(printShiftData.totalRevenue || printShiftData.expected || 0).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</td>
-                    <td className="border border-slate-300 p-1 font-mono text-rose-800">-{((printShiftData.expensesTotal) || 0).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</td>
-                    <td className="border border-slate-300 p-1 font-mono text-indigo-900">
-                      {((printShiftData.totalRevenue || printShiftData.expected || 0) - (printShiftData.expensesTotal || 0)).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}
-                    </td>
-                  </tr>
-                </tfoot>
-              </table>
-            </div>
-
-            {/* 4. Cash Drawer Reconciliation Formula Box */}
-            <div className="mb-2.5 border border-indigo-300 bg-indigo-50/20 rounded-lg p-2 text-xs space-y-1">
-              <div className="flex justify-between items-center border-b border-indigo-100 pb-0.5">
-                <span className="font-black text-indigo-950 text-[11px] flex items-center gap-1">
-                  💵 {isEn ? 'Cash Drawer Reconciliation Formula' : 'معادلة مطابقة الخزنة النقدية الكاش بالدرج (Cash Reconciliation)'}
-                </span>
-                <span className="text-[9px] bg-indigo-100 text-indigo-800 px-1.5 py-0.5 rounded font-bold">
-                  {isEn ? 'Drawer Reconciliation' : 'مطابقة الدرج'}
-                </span>
-              </div>
-              <div className="grid grid-cols-3 gap-1.5 text-[10px] pt-0.5">
-                <div>
-                  <span className="text-slate-500 block">{isEn ? 'Opening Float:' : 'عهدة الافتتاح:'}</span>
-                  <span className="font-mono font-bold text-slate-800">{(printShiftData.startCash || 0).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</span>
-                </div>
-                <div>
-                  <span className="text-slate-500 block">{isEn ? '+ Cash Receipts:' : '+ المقبوضات الكاش:'}</span>
-                  <span className="font-mono font-bold text-emerald-700">+{(printShiftData.cashRevenue || printShiftData.cashAmount || 0).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</span>
-                </div>
-                <div>
-                  <span className="text-slate-500 block">{isEn ? '- Deducted Cash Expenses:' : '- مصاريف الكاش المخصومة:'}</span>
-                  <span className="font-mono font-bold text-rose-600">-{((printShiftData.cashExpenses !== undefined ? printShiftData.cashExpenses : 0) || 0).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</span>
-                </div>
-              </div>
-              <div className="border-t border-dashed border-indigo-200 pt-1 flex flex-wrap justify-between items-center text-[10px] font-bold gap-2">
-                <div>
-                  <span className="text-slate-700">{isEn ? 'Expected Drawer Cash: ' : 'الكاش المتوقع بالدرج: '}</span>
-                  <span className="font-mono text-indigo-900 font-black">{(printShiftData.expectedCash || 0).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</span>
-                </div>
-                <div>
-                  <span className="text-slate-700">{isEn ? 'Actual Drawer Cash: ' : 'الكاش الفعلي بالدرج: '}</span>
-                  <span className="font-mono text-slate-900 font-black">{(printShiftData.actual || 0).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</span>
-                </div>
-                <div className="bg-white px-2 py-0.5 rounded border border-indigo-200">
-                  <span className="text-slate-600">{isEn ? 'Reconciliation Status: ' : 'حالة المطابقة: '}</span>
-                  <span className={`font-mono font-black ${
-                    printShiftData.discrepancy === 0 
-                      ? 'text-emerald-700' 
-                      : printShiftData.discrepancy < 0 
-                        ? 'text-rose-600' 
-                        : 'text-indigo-600'
-                  }`}>
-                    {printShiftData.discrepancy === 0 
-                      ? (isEn ? 'Exact Match (0)' : 'مطابق تماماً (0)') 
-                      : `${printShiftData.discrepancy > 0 ? (isEn ? 'Surplus: +' : 'زيادة: +') : (isEn ? 'Deficit: ' : 'عجز: ')}${printShiftData.discrepancy.toLocaleString()} ${isEn ? 'EGP' : 'ج.م'}`}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* 5. Itemized Expenses Section */}
-            {printShiftData.expensesList && printShiftData.expensesList.length > 0 && (
-              <div className="mb-2.5 border border-rose-200 rounded-lg p-2">
-                <span className="text-[10px] font-extrabold text-rose-900 block mb-1">
-                  📉 {isEn ? `Deducted Shift Expenses Table (${printShiftData.expensesList.length} items)` : `جدول المصاريف المخصومة بالوردية (${printShiftData.expensesList.length} بند)`}
-                </span>
-                <table className="w-full border-collapse border border-slate-300 text-[10px]">
-                  <thead>
-                    <tr className="bg-rose-50 text-rose-900 font-bold">
-                      <th className="border border-slate-300 p-1 text-start">{isEn ? 'Expense Description' : 'بيان المصروف'}</th>
-                      <th className="border border-slate-300 p-1 text-center">{isEn ? 'Category' : 'الفئة'}</th>
-                      <th className="border border-slate-300 p-1 text-center">{isEn ? 'Deduction Method' : 'طريقة الخصم'}</th>
-                      <th className="border border-slate-300 p-1 text-end">{isEn ? 'Amount' : 'المبلغ'}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {printShiftData.expensesList.map((exp: any, idx: number) => (
-                      <tr key={exp.id || idx}>
-                        <td className="border border-slate-300 p-1 font-bold text-slate-800">{exp.title}</td>
-                        <td className="border border-slate-300 p-1 text-center text-slate-600">{exp.category || (isEn ? 'General' : 'عام')}</td>
-                        <td className="border border-slate-300 p-1 text-center font-bold text-slate-700">{paymentMethodLabel(exp.paymentMethod,isEn)}</td>
-                        <td className="border border-slate-300 p-1 text-end font-mono font-bold text-rose-700">-{exp.amount.toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-
-            {/* 6. Itemized Patients & Collections Table */}
-            <div className="mb-2.5 border border-slate-300 rounded-lg p-2">
-              <span className="text-[10px] font-extrabold text-slate-900 block mb-1">
-                📋 {isEn ? `Shift Bookings & Patient Payments Details (${printShiftData.appointments ? printShiftData.appointments.length : 0} bookings/ops)` : `تفاصيل الحجوزات والمدفوعات المحصلة من المرضى بالوردية (${printShiftData.appointments ? printShiftData.appointments.length : 0} حجز/عملية)`}
-              </span>
-              <table className="w-full border-collapse border border-slate-300 text-[10px]">
-                <thead>
-                  <tr className="bg-slate-100 text-slate-800 font-bold">
-                    <th className="border border-slate-300 p-1 text-start">{isEn ? 'Time' : 'الوقت'}</th>
-                    <th className="border border-slate-300 p-1 text-start">{isEn ? 'Patient Name' : 'اسم المريض'}</th>
-                    <th className="border border-slate-300 p-1 text-start">{isEn ? 'Treatment / Procedure' : 'نوع العلاج / الإجراء'}</th>
-                    <th className="border border-slate-300 p-1 text-center">{isEn ? 'Payment Method' : 'طريقة الدفع'}</th>
-                    <th className="border border-slate-300 p-1 text-end">{isEn ? 'Total Cost' : 'التكلفة الإجمالية'}</th>
-                    <th className="border border-slate-300 p-1 text-end">{isEn ? 'Collected in Shift' : 'المحصل بالوردية'}</th>
-                    <th className="border border-slate-300 p-1 text-end">{isEn ? 'Remaining (Credit)' : 'المتبقي (آجل)'}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(printShiftData.paymentRecords && printShiftData.paymentRecords.length > 0
-                    ? printShiftData.paymentRecords
-                    : printShiftData.appointments || []
-                  ).map((item: any, idx: number) => {
-                    const isPaymentRecord = !!item.app;
-                    const app = isPaymentRecord ? item.app : item;
-                    const paid = isPaymentRecord ? item.amount : (app.paidAmount !== undefined ? app.paidAmount : app.price);
-                    const remaining = app.remainingAmount !== undefined ? app.remainingAmount : 0;
-                    const method = isPaymentRecord ? item.paymentMethod : app.paymentMethod;
-                    const timeVal = isPaymentRecord ? item.time : app.time;
-                    const isUnpaid = (paid || 0) === 0;
-                    return (
-                      <tr key={item.id || idx} className={isUnpaid ? 'bg-rose-100/80 text-rose-950 font-bold' : ''}>
-                        <td className="border border-slate-300 p-1 font-mono text-slate-600">{(isEn ? formatTimeTo12Hour(timeVal).replace(/ص$/, 'AM').replace(/م$/, 'PM') : formatTimeTo12Hour(timeVal))}</td>
-                        <td className="border border-slate-300 p-1 font-bold text-slate-800">{app.patientName} {isUnpaid ? (isEn ? '⚠️ (Unpaid)' : '⚠️ (لم يدفع)') : ''}</td>
-                        <td className="border border-slate-300 p-1 text-slate-700">{app.treatmentType || (isEn ? 'Dental Treatment' : 'علاج أسنان')}{item.notes ? ` (${item.notes})` : ''}</td>
-                        <td className="border border-slate-300 p-1 text-center font-bold text-slate-700">{paymentMethodLabel(formatPaymentMethod(method),isEn)}</td>
-                        <td className="border border-slate-300 p-1 text-end font-mono text-slate-700">{(app.price || 0).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</td>
-                        <td className={`border border-slate-300 p-1 text-end font-mono font-bold ${isUnpaid ? 'text-rose-700' : 'text-emerald-700'}`}>{(paid || 0).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</td>
-                        <td className="border border-slate-300 p-1 text-end font-mono font-bold text-amber-700">{(remaining || 0).toLocaleString()} {isEn ? 'EGP' : 'ج.م'}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-
-            {/* 7. Shift Notes */}
-            {printShiftData.notes && (
-              <div className="mb-2 bg-slate-50 border border-slate-200 rounded-lg p-1.5 text-[9px]">
-                <span className="font-bold text-slate-800 block mb-0.5">{isEn ? '📝 Shift Notes & Cash Notes:' : '📝 ملاحظات الوردية ومذكرة الخزنة:'}</span>
-                <p className="whitespace-pre-line text-slate-600 font-mono leading-relaxed">{printShiftData.notes}</p>
-              </div>
-            )}
-
-            {/* 8. Official Signatures Footer */}
-            <div className="mt-3 pt-2 border-t border-slate-300 flex justify-between items-center text-[9px] text-slate-500 font-bold">
-              <span>{isEn ? 'Cashier / Reception signature: .........................' : 'توقيع مسؤول الكاشير / السكرتارية: .........................'}</span>
-              <span>{isEn ? 'Doctor / Clinic manager signature: .........................' : 'توقيع طبيب / مدير العيادة: .........................'}</span>
-              <span>{isEn ? 'Printed:' : 'طبع بتاريخ:'} {new Date().toLocaleString(isEn ? 'en-GB' : 'ar-EG')}</span>
-            </div>
-          </div>
-        )}
-      </PrintPreviewModal>
+        htmlContent={shiftPrintHtml}
+      />
 
       {/* Screen Title Block */}
       <div className="print:hidden flex flex-col justify-between gap-5 bg-[#272E40] p-6 rounded-3xl border border-slate-200/80 shadow-xs relative overflow-hidden">
@@ -3459,6 +3244,8 @@ export default function ClinicFinancials({
 
       {financialModalPatient && (
         <PatientFinancialsModal
+
+          clinic={clinic}
           isOpen={!!financialModalPatient}
           onClose={() => {
             setFinancialModalPatient(null);

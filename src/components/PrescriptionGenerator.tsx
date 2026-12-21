@@ -2283,6 +2283,7 @@ export default function PrescriptionGenerator({ clinic, isStaff, initialPatientI
         isOpen={!!previewHtml}
         onClose={() => setPreviewHtml(null)}
         title={isEn ? "Prescription Print Preview" : "معاينة وطباعة الروشتة الطبية"}
+        paper="A4"
         htmlContent={previewHtml || ''}
       />
     </div>

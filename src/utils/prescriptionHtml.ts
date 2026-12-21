@@ -1,5 +1,11 @@
 import { Clinic, CustomPrescriptionPadConfig, DEFAULT_CUSTOM_PRESCRIPTION_PAD_CONFIG } from '../types';
 import { getEffectivePadConfig } from './storage';
+import { CAIRO_FONT_CSS, PRINT_FONT_STACK } from './printFonts';
+
+// Monochrome inline icons replace emoji in printed output: emoji render as colour glyphs
+// (or tofu) on some printers and were reported as looking out of place on paper.
+const ICON_PIN = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-inline-end:4px"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>`;
+const ICON_PHONE = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-inline-end:4px"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1.9.4 1.8.7 2.6a2 2 0 0 1-.5 2.1L8.1 9.6a16 16 0 0 0 6 6l1.2-1.2a2 2 0 0 1 2.1-.5c.8.3 1.7.6 2.6.7a2 2 0 0 1 1.7 2z"/></svg>`;
 
 interface GeneratePrescriptionHtmlParams {
   clinic: Clinic;
@@ -42,6 +48,14 @@ export function generatePrescriptionHTML({
   };
 
   const formattedDate = formatPrescriptionDate(dateStr);
+
+  // The printed sheet identifies the clinic first; a doctor name is printed only
+  // when the clinic actually saved one (never a hardcoded placeholder name).
+  const clinicNameAr = clinic.nameAr || clinic.name || '';
+  const clinicNameEn = clinic.nameEn || clinic.name || '';
+  const doctorNameAr = clinic.doctorName || '';
+  const doctorNameEn = clinic.doctorNameEn || clinic.doctorName || '';
+  const fontStyles = `<style>${CAIRO_FONT_CSS}</style>`;
 
   // Check if Custom Prescription Pad style is selected
   if (pStyle === 'custom_pad') {
@@ -87,17 +101,15 @@ export function generatePrescriptionHTML({
       <head>
         <meta charset="UTF-8">
         <title>${isEn ? 'Medical Prescription' : 'روشتة علاجية'} - ${patientName}</title>
-        <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;900&display=swap" rel="stylesheet">
+        ${fontStyles}
         <style>
-          @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap');
-          
           @page {
             size: A4 portrait;
             margin: 0;
           }
           
           body {
-            font-family: 'Cairo', sans-serif;
+            font-family: ${PRINT_FONT_STACK};
             background-color: #ffffff;
             color: #0f172a;
             margin: 0;
@@ -249,13 +261,16 @@ export function generatePrescriptionHTML({
     <html lang="${isEn ? 'en' : 'ar'}" dir="${isEn ? 'ltr' : 'rtl'}">
     <head>
       <meta charset="UTF-8">
-      <title>${isEn ? 'Medical Prescription' : 'روشتة علاجية'} - ${clinic.nameEn || clinic.name}</title>
-      <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;900&display=swap" rel="stylesheet">
+      <title>${isEn ? 'Medical Prescription' : 'روشتة علاجية'} - ${clinicNameEn || clinicNameAr}</title>
+      ${fontStyles}
       <style>
-        @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap');
-        
+        @page {
+          size: A4 portrait;
+          margin: 10mm;
+        }
+
         body {
-          font-family: 'Cairo', sans-serif;
+          font-family: ${PRINT_FONT_STACK};
           background-color: #ffffff;
           color: #0f172a;
           margin: 0;
@@ -336,10 +351,23 @@ export function generatePrescriptionHTML({
           font-size: 32px;
         }
 
-        .doctor-name-ar {
-          font-size: 20px;
+        .clinic-title-ar {
+          font-size: 21px;
           font-weight: 900;
           margin: 0;
+          line-height: 1.2;
+        }
+        .clinic-title-en {
+          font-size: 18px;
+          font-weight: 800;
+          margin: 0;
+          line-height: 1.2;
+          font-family: system-ui, sans-serif;
+        }
+        .doctor-name-ar {
+          font-size: 13px;
+          font-weight: 700;
+          margin: 4px 0 0 0;
           line-height: 1.2;
         }
         .specialty-ar {
@@ -349,9 +377,9 @@ export function generatePrescriptionHTML({
           font-weight: 700;
         }
         .doctor-name-en {
-          font-size: 18px;
-          font-weight: 800;
-          margin: 0;
+          font-size: 12px;
+          font-weight: 600;
+          margin: 3px 0 0 0;
           line-height: 1.2;
           font-family: system-ui, sans-serif;
         }
@@ -519,15 +547,17 @@ export function generatePrescriptionHTML({
 
         <div class="header-layout">
           <div class="header-right">
-            <h1 class="doctor-name-ar">${clinic.doctorName || 'د. محمد السعدني'}</h1>
-            <p class="specialty-ar">${clinic.doctorSpecialtyAr || 'أخصائي طب وجراحة الأسنان'}</p>
+            <h1 class="clinic-title-ar">${clinicNameAr}</h1>
+            ${doctorNameAr ? `<p class="doctor-name-ar">د. ${doctorNameAr}</p>` : ''}
+            ${clinic.doctorSpecialtyAr ? `<p class="specialty-ar">${clinic.doctorSpecialtyAr}</p>` : ''}
           </div>
           <div class="header-center">
             ${logoHTML}
           </div>
           <div class="header-left">
-            <h2 class="doctor-name-en">${clinic.doctorNameEn || 'Dr. Mohamed El-Saadany'}</h2>
-            <p class="specialty-en">${clinic.doctorSpecialtyEn || 'Dental & Oral Surgeon'}</p>
+            <h2 class="clinic-title-en">${clinicNameEn}</h2>
+            ${doctorNameEn ? `<p class="doctor-name-en">Dr. ${doctorNameEn}</p>` : ''}
+            ${clinic.doctorSpecialtyEn ? `<p class="specialty-en">${clinic.doctorSpecialtyEn}</p>` : ''}
           </div>
         </div>
 
@@ -560,8 +590,8 @@ export function generatePrescriptionHTML({
 
         <div class="prescription-footer">
           <div class="footer-info">
-            <span>📍 ${clinic.address || (isEn ? 'Address Unspecified' : 'العنوان غير محدد')}</span>
-            <span>📞 ${clinic.doctorPhone || clinic.additionalPhones?.[0] || (isEn ? 'Phone Unspecified' : 'الهاتف غير محدد')}</span>
+            <span>${ICON_PIN}${clinic.address || (isEn ? 'Address Unspecified' : 'العنوان غير محدد')}</span>
+            <span>${ICON_PHONE}${clinic.doctorPhone || clinic.additionalPhones?.[0] || (isEn ? 'Phone Unspecified' : 'الهاتف غير محدد')}</span>
           </div>
           <div class="doctor-signature">
             <span>${isEn ? "Doctor's Signature & Stamp" : 'توقيع الطبيب المعالج'}</span>
